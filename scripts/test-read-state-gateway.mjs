@@ -139,13 +139,15 @@ try {
     assert.equal(row.completionUnread, false)
   })
 
-  await check('acknowledging forwards the completed turn to the Host', async () => {
+  await check('marking read clears the manual reminder, not just the position', async () => {
     calls.length = 0
     const response = await post('/v1/sessions/read-state', { sessionId: 'session%2Fa', read: true })
     assert.equal(response.status, 200)
     const mark = calls.find(call => call.endpoint === 'sessionStatus/mark')
     assert.ok(mark, 'the gateway must write the Host record rather than a local copy')
-    assert.deepEqual(mark.args, { sessionId: 'session%2Fa', action: { type: 'acknowledge', throughTurn: 5 } })
+    // `read`, not `acknowledge`: acknowledge keeps a reminder the desktop set by hand, so
+    // a Session marked unread there would stay unread after the phone opened it.
+    assert.deepEqual(mark.args, { sessionId: 'session%2Fa', action: { type: 'read', throughTurn: 5 } })
   })
 
   await check('marking unread asks for the manual reminder, not an acknowledgement', async () => {

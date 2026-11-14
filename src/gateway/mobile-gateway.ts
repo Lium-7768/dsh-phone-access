@@ -1532,12 +1532,16 @@ export class MobileGateway {
    */
   async #markRead(sessionId: string, read: boolean): Promise<void> {
     const completedTurn = this.#readCompletedTurn.get(sessionId) ?? 0
+    // `read` rather than `acknowledge`: opening a conversation has to clear a reminder the
+    // desktop set by hand, which is what the Host does when its own main view switches to
+    // that Session. `acknowledge` only advances the read position and keeps the manual
+    // mark, so a Session marked unread on the desktop would stay unread on the phone.
     // The Host publishes the result on its follow stream, which updates `#readState` and
     // broadcasts; nothing is written locally, so a rejected mark leaves the old value.
     await this.#dsh.call(
       'sessionStatus/mark',
       read
-        ? { sessionId, action: { type: 'acknowledge', throughTurn: completedTurn } }
+        ? { sessionId, action: { type: 'read', throughTurn: completedTurn } }
         : { sessionId, action: { type: 'unread' } },
     )
   }
