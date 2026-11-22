@@ -880,6 +880,32 @@ export class MobileGateway {
       )
       return
     }
+    const scheduleEdit = url.pathname.match(/^\/v1\/schedules\/([^/]+)\/edit$/)
+    if (scheduleEdit !== null) {
+      const id = decodePathSegment(scheduleEdit)
+      const expectedUpdatedAt = body.expectedUpdatedAt
+      if (expectedUpdatedAt !== null && typeof expectedUpdatedAt !== 'string')
+        throw new GatewayHttpError('bad-request', '缺少任务版本，请刷新后重试。')
+      const rawPatch = requireObject(body.patch, '缺少任务修改内容。')
+      const patch: Record<string, unknown> = {}
+      if (rawPatch.title !== undefined) patch.title = requireText(rawPatch.title, '任务名称不能为空。')
+      if (rawPatch.prompt !== undefined) patch.prompt = requireText(rawPatch.prompt, '任务指令不能为空。')
+      if (rawPatch.timing !== undefined) patch.timing = requireObject(rawPatch.timing, '任务时间规则无效。')
+      if (rawPatch.target !== undefined) patch.target = requireObject(rawPatch.target, '任务执行位置无效。')
+      if (rawPatch.active !== undefined) {
+        if (typeof rawPatch.active !== 'boolean') throw new GatewayHttpError('bad-request', '任务状态参数无效。')
+        patch.active = rawPatch.active
+      }
+      if (Object.keys(patch).length === 0) throw new GatewayHttpError('bad-request', '至少需要修改一项任务内容。')
+      writeJson(
+        response,
+        200,
+        await this.#response(
+          await this.#dsh.call('schedule/edit', { request: { id, action: 'update', patch, expectedUpdatedAt } }),
+        ),
+      )
+      return
+    }
     const schedule = url.pathname.match(/^\/v1\/schedules\/([^/]+)\/(pause|resume|delete)$/)
     if (schedule !== null) {
       const id = decodePathSegment(schedule)
@@ -1279,21 +1305,23 @@ export class MobileGateway {
         if (snapshot.type !== 'snapshot') break
         const cursor = snapshot.cursor
         if (beforeSeq === undefined || typeof cursor !== 'number') {
+          const opening = trimHistoryPage(snapshot.records ?? [], maxMessages)
           return {
-            events: snapshot.records ?? [],
-            ...(snapshot.hasMore === undefined ? {} : { hasMore: snapshot.hasMore }),
+            events: opening.records,
+            hasMore: opening.hasMore ?? snapshot.hasMore,
             ...(snapshot.projections === undefined ? {} : { projections: snapshot.projections }),
-            items: toMobileHistoryItems(snapshot.records ?? []),
+            items: toMobileHistoryItems(opening.records),
           }
         }
         const page = await this.#dsh.call<DshPage>('session/page', {
           request: { address, throughSeq: cursor, beforeSeq, ...(maxMessages === undefined ? {} : { maxMessages }) },
         })
+        const trimmed = trimHistoryPage(page.records ?? [], maxMessages)
         return {
-          events: page.records ?? [],
-          ...(page.hasMore === undefined ? {} : { hasMore: page.hasMore }),
+          events: trimmed.records,
+          hasMore: trimmed.hasMore ?? page.hasMore,
           ...(snapshot.projections === undefined ? {} : { projections: snapshot.projections }),
-          items: toMobileHistoryItems(page.records ?? []),
+          items: toMobileHistoryItems(trimmed.records),
         }
       }
     } finally {
@@ -2322,6 +2350,42 @@ function optionalRevision(value: unknown): number | undefined {
     throw new GatewayHttpError('bad-request', '设置版本号必须是非负整数。')
   return value
 }
+/**
+ * The event types the desktop counts as one message when it sizes a history page.
+ * A page's message budget therefore bounds how many of these an older page carries,
+ * not how many events reach the phone.
+ */
+const MOBILE_MESSAGE_TYPES = new Set(['user/message', 'assistant/message'])
+
+/**
+ * Cut one older page down to the message budget the phone asked for.
+ *
+ * The desktop sizes a page by messages but returns every event behind them, so a
+ * single assistant message can bring thousands of chunk and tool events with it.
+ * Forwarding that whole prefix repeats rows the phone already holds, and the phone's
+ * dedupe then reports no change, so paging appears to do nothing. Cutting on message
+ * boundaries keeps one page small enough to advance the cursor, and reports `hasMore`
+ * so the next press asks for the page before this one.
+ *
+ * @param records - The page the desktop returned, oldest first.
+ * @param maxMessages - The message budget the phone requested, when it set one.
+ * @returns The trimmed page and whether records remain before it.
+ */
+function trimHistoryPage(
+  records: readonly DshHistoryRecord[],
+  maxMessages: number | undefined,
+): { records: DshHistoryRecord[]; hasMore?: boolean } {
+  if (maxMessages === undefined) return { records: [...records] }
+  let seen = 0
+  for (let index = records.length - 1; index >= 0; index -= 1) {
+    const type = records[index]?.event?.type
+    if (typeof type !== 'string' || !MOBILE_MESSAGE_TYPES.has(type)) continue
+    seen += 1
+    if (seen > maxMessages) return { records: records.slice(index + 1), hasMore: true }
+  }
+  return { records: [...records] }
+}
+
 function toMobileHistoryItems(records: readonly DshHistoryRecord[]): MobileHistoryItem[] {
   return records.flatMap(entry => {
     const event = entry.event

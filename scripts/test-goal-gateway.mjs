@@ -247,6 +247,41 @@ try {
     endpoint: 'schedule/history',
     args: { request: { id: 'task', limit: 20, before: 'm1' } },
   })
+  assert.equal((await post('/v1/schedules/task/edit', { expectedUpdatedAt: null, patch: {} })).status, 400)
+  assert.equal((await post('/v1/schedules/task/edit', { patch: { title: 'Updated' } })).status, 400)
+  assert.equal(
+    (await post('/v1/schedules/task/edit', { expectedUpdatedAt: '2026-01-01T00:00:00Z', patch: { title: '  ' } }))
+      .status,
+    400,
+  )
+  assert.equal(
+    (
+      await post('/v1/schedules/task/edit', {
+        expectedUpdatedAt: '2026-01-01T00:00:00Z',
+        patch: {
+          title: ' Updated ',
+          prompt: 'New prompt',
+          timing: { kind: 'daily', daily: { time: '09:00:00', time_zone: 'UTC' } },
+        },
+      })
+    ).status,
+    200,
+  )
+  assert.deepEqual(calls.at(-1), {
+    endpoint: 'schedule/edit',
+    args: {
+      request: {
+        id: 'task',
+        action: 'update',
+        patch: {
+          title: 'Updated',
+          prompt: 'New prompt',
+          timing: { kind: 'daily', daily: { time: '09:00:00', time_zone: 'UTC' } },
+        },
+        expectedUpdatedAt: '2026-01-01T00:00:00Z',
+      },
+    },
+  })
   // A visible background job must also be stoppable.
   assert.deepEqual((await (await post('/v1/sessions/session%2Fa/jobs/job%2F1/kill', {})).json()).data, {
     outcome: 'requested',
