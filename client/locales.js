@@ -34,7 +34,7 @@ export const zh = {
   capsCard: '连接方式',
   capsIntro: '选择手机可以用哪些方式连到这台电脑，改动立即生效。',
   capsLan: '局域网',
-  capsLanHint: '同一 Wi-Fi 下可直接连接，无需公网。关闭后只保留隧道这一条路。',
+  capsLanHint: '同一 Wi-Fi 下可直接连接，无需公网。局域网连接不加密，只在家里或公司等可信网络打开。',
   capsTunnel: '公网隧道',
   capsTunnelNone: '关闭',
   capsTunnelQuick: '临时地址',
@@ -88,6 +88,11 @@ export const zh = {
   passwordChange: '修改访问密码',
   capsTunnelNoneHint: '不运行公网隧道，只保留局域网（如果开启）。',
   devicesUnit: '台',
+  revokeAllConfirm: '同时让所有已配对的手机退出？',
+  revokeAllConfirmBody: '如果密码可能已经泄露，选「确定」：所有手机都要重新扫码或登录。选「取消」只换密码，已连接的手机继续可用。',
+  capsFullAccess: '提升权限',
+  capsFullAccessHint:
+    '允许手机开启「完全访问」、在新目录里建会话或添加工作区。关闭时手机只能用「只读」和「工作区可写」，手机凭证泄露时影响更小。',
 
   qrHint: '二维码一次性使用，五分钟内有效；扫过或过期后需要重新生成。',
   loading: '正在读取…',
@@ -123,7 +128,7 @@ export const en = {
   capsCard: 'Connection',
   capsIntro: 'Choose how phones reach this computer. Changes apply immediately.',
   capsLan: 'Local network',
-  capsLanHint: 'Connect over the same Wi-Fi, no public address needed. Turn off to leave only the tunnel.',
+  capsLanHint: 'Connect over the same Wi-Fi, no public address needed. This link is not encrypted: turn it on only on a trusted network.',
   capsTunnel: 'Public tunnel',
   capsTunnelNone: 'Off',
   capsTunnelQuick: 'Temporary address',
@@ -177,6 +182,12 @@ export const en = {
   passwordChange: 'Change the access password',
   capsTunnelNoneHint: 'No public tunnel; only the local network, when enabled.',
   devicesUnit: 'paired',
+  revokeAllConfirm: 'Sign every paired phone out as well?',
+  revokeAllConfirmBody:
+    'Choose OK if the password may have leaked: every phone must scan or sign in again. Cancel only changes the password; connected phones keep working.',
+  capsFullAccess: 'Raise permissions',
+  capsFullAccessHint:
+    'Let phones switch to Full access, start sessions in new folders, or add workspaces. When off, phones use only Read only and Workspace write, which limits what a leaked phone credential can do.',
 
   qrHint: 'Single use, valid for five minutes. Scan it again after it expires.',
   loading: 'Reading…',

@@ -3,12 +3,13 @@
  *
  * The packaged defaults live in `cordis.patch.yml`, which a reader of the settings
  * page cannot edit. Everything a phone connection depends on is therefore also a
- * choice here: whether the front listens beyond loopback, and which public tunnel
- * runs. A value present in this file wins over the packaged config.
+ * choice here: whether the front listens beyond loopback, which public tunnel
+ * runs, and whether a phone may raise its own permissions. A value present in this
+ * file wins over the packaged config.
  *
  * @module dsh-phone-access/settings
  */
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
 
 /** Public tunnel modes the section may choose. */
@@ -24,6 +25,12 @@ export interface BridgeSettings {
   tunnelName: string
   /** Public hostname routed to the named tunnel. */
   hostname: string
+  /**
+   * Let a paired phone choose 完全访问, or start a session in a directory that is not
+   * already a workspace. Off by default: a leaked phone credential should not be able
+   * to widen what the agent may touch.
+   */
+  allowFullAccess: boolean
 }
 
 /** Where the choices are stored. */
@@ -51,6 +58,8 @@ export function readSettings(path: string, fallback: BridgeSettings): BridgeSett
       tunnelName:
         typeof parsed.tunnelName === 'string' && parsed.tunnelName !== '' ? parsed.tunnelName : fallback.tunnelName,
       hostname: typeof parsed.hostname === 'string' ? parsed.hostname : fallback.hostname,
+      allowFullAccess:
+        typeof parsed.allowFullAccess === 'boolean' ? parsed.allowFullAccess : fallback.allowFullAccess,
     }
   } catch {
     return fallback
@@ -58,12 +67,14 @@ export function readSettings(path: string, fallback: BridgeSettings): BridgeSett
 }
 
 /**
- * Persist the choices.
+ * Persist the choices, readable only by the owner.
  *
  * @param path - File holding the choices.
  * @param value - Choices to store.
  */
 export function writeSettings(path: string, value: BridgeSettings): void {
-  mkdirSync(dirname(path), { recursive: true })
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
   writeFileSync(path, JSON.stringify(value, null, 2), { mode: 0o600 })
+  // `mode` applies only when the file is created; tighten one an older build left open.
+  chmodSync(path, 0o600)
 }

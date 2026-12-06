@@ -69,10 +69,14 @@ const stateStream = async function* (signal) {
   await new Promise(resolve => (signal.aborted ? resolve() : signal.addEventListener('abort', resolve, { once: true })))
 }
 const gateway = new MobileGateway({
+  // These routes are checked with the owner's permission-raise switch on; the
+  // refusals with it off are covered by test-security.mjs.
+  allowFullAccess: () => true,
   wireClient: {
     async call(endpoint, args) {
       calls.push({ endpoint, args })
       if (endpoint === 'schedule/catalog') return [{ id: 'task', status: 'active' }]
+      if (endpoint === 'schedule/deleteInactive') return { deleted: 2 }
       if (endpoint === 'schedule/edit') return { id: 'task', status: args.request.patch?.active ? 'active' : 'paused' }
       if (endpoint === 'schedule/create') return { ...args.request, id: 'created', status: 'active' }
       if (endpoint === 'schedule/run') return { id: args.request.id, status: 'active' }
@@ -176,6 +180,8 @@ try {
   assert.deepEqual((await (await post('/v1/schedules/catalog', {})).json()).data, {
     items: [{ id: 'task', status: 'active' }],
   })
+  assert.deepEqual((await (await post('/v1/schedules/delete-inactive', {})).json()).data, { deleted: 2 })
+  assert.deepEqual(calls.at(-1), { endpoint: 'schedule/deleteInactive', args: {} })
   assert.equal((await post('/v1/schedules/task/pause', {})).status, 400)
   assert.equal((await post('/v1/schedules/task/pause', { expectedUpdatedAt: 7 })).status, 400)
   assert.equal((await post('/v1/schedules/task/pause', { expectedUpdatedAt: null })).status, 200)

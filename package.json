@@ -1,6 +1,6 @@
 {
   "name": "dsh-phone-access",
-  "version": "0.1.12",
+  "version": "0.1.13",
   "description": "Reach this DeepSeek Harness desktop from the native mobile client over the public internet, with an address and a password.",
   "private": false,
   "repository": {
@@ -55,6 +55,8 @@
     "verify": "npm run typecheck && npm run build && npm run check",
     "build:client": "node scripts/build-client.mjs",
     "test:goals": "node scripts/test-goal-gateway.mjs",
+    "test:security": "node scripts/test-security.mjs",
+    "test": "npm run test:goals && npm run test:read-state && npm run test:security",
     "prepack": "npm run verify",
     "typecheck": "tsc --noEmit",
     "format": "prettier --write \"src/**/*.ts\" \"client/*.js\" \"scripts/*.mjs\"",

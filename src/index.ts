@@ -13,7 +13,7 @@
  *
  * @module dsh-phone-access
  */
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { homedir, networkInterfaces } from 'node:os'
 import { join } from 'node:path'
@@ -29,7 +29,7 @@ import {
   currentLaunchToken,
   listenForLaunchToken,
 } from './launch-token-source.ts'
-import { PasswordStore } from './password.ts'
+import { AuthRateLimit, PasswordStore } from './password.ts'
 import { PersistentDeviceRegistry } from './persistent-registry.ts'
 import { BRIDGE_RPC_CHANNEL, handleSettingsRpc, type Result } from './settings-rpc.ts'
 import { readSettings, writeSettings, type BridgeSettings, type TunnelMode } from './settings.ts'
@@ -82,6 +82,11 @@ export interface Config {
    * the QR payload carries `http://<lan-address>:<port>`.
    */
   lan?: boolean
+  /**
+   * Let a paired phone choose 完全访问, start a session outside the existing
+   * workspaces, or add a workspace. Off unless the owner turns it on.
+   */
+  allowFullAccess?: boolean
 }
 
 /** Live bridge state the Settings section reads, set once boot completes. */
@@ -108,6 +113,8 @@ interface SettingsSectionState {
   settings: () => BridgeSettings
   /** Stores and applies new choices. */
   applySettings: (next: BridgeSettings) => Promise<void>
+  /** Ends the live streams of phones whose credential was revoked. */
+  disconnectDevices: () => void
 }
 
 /** Resolved settings. */
@@ -122,6 +129,8 @@ interface ResolvedConfig {
   publicUrlFile: string
   /** Packaged tunnel mode, used until the section saves a choice. */
   tunnelMode: TunnelMode
+  /** Packaged permission-raise switch, used until the section saves a choice. */
+  allowFullAccess: boolean
 }
 
 /**
@@ -134,19 +143,21 @@ function resolveConfig(raw: Config): ResolvedConfig {
   return {
     enabled: raw.enabled ?? true,
     port: raw.port ?? 0,
-    tunnel: raw.tunnel ?? true,
+    tunnel: raw.tunnel ?? 'off',
     tunnelName: raw.tunnelName ?? '',
     hostname: raw.hostname ?? '',
     lan: raw.lan ?? false,
     publicUrlFile: raw.publicUrlFile ?? '',
-    // `tunnel: true` is the legacy on-switch and means a quick tunnel; only the
-    // three named modes reach the settings surface.
+    // No public address until the owner asks for one. `tunnel: true` is the legacy
+    // on-switch and means a quick tunnel; only the three named modes reach the
+    // settings surface.
     tunnelMode:
       raw.tunnel === 'named' || raw.tunnel === 'quick' || raw.tunnel === 'off'
         ? raw.tunnel
-        : raw.tunnel === false
-          ? 'off'
-          : 'quick',
+        : raw.tunnel === true
+          ? 'quick'
+          : 'off',
+    allowFullAccess: raw.allowFullAccess === true,
     // An empty string in cordis.patch.yml means "use the default", not "write to
     // the current directory": mkdirSync('') throws.
     dataDir:
@@ -232,7 +243,6 @@ export function apply(ctx: Context, raw: Config = {}): void {
             publicUrl: state.publicUrl(),
             lanUrl: state.lanUrl(),
             hostname: state.hostname(),
-            password: state.password.value,
             tunnelRunning: state.tunnelRunning(),
             tunnelConnected: state.tunnelConnected(),
             frontPort: state.frontPort,
@@ -253,6 +263,7 @@ export function apply(ctx: Context, raw: Config = {}): void {
           restartTunnel: state.restartTunnel,
           settings: state.settings,
           applySettings: state.applySettings,
+          disconnectDevices: state.disconnectDevices,
           log: message => log(message),
         },
         endpoint,
@@ -296,7 +307,14 @@ export function apply(ctx: Context, raw: Config = {}): void {
     }
 
     async function boot(hostOrigin: string): Promise<void> {
-      mkdirSync(cfg.dataDir, { recursive: true })
+      // The directory holds the password and device hashes: owner-only, including a
+      // directory an older build created with the default mode.
+      mkdirSync(cfg.dataDir, { recursive: true, mode: 0o700 })
+      try {
+        chmodSync(cfg.dataDir, 0o700)
+      } catch {
+        // A directory the user chose and owns elsewhere may refuse; its files stay 0600.
+      }
       const password = new PasswordStore(join(cfg.dataDir, 'password'))
       const devices = new PersistentDeviceRegistry(join(cfg.dataDir, 'devices.json'))
       const cookie = await obtainCookie(hostOrigin)
@@ -310,10 +328,6 @@ export function apply(ctx: Context, raw: Config = {}): void {
           return undefined
         }
       }
-      const gateway = new MobileGateway({ dshUrl: hostOrigin, devices, cookie, cookieProvider: mintCookie })
-      const { url: gatewayUrl } = await gateway.start()
-      log(`gateway listening at ${gatewayUrl}`)
-
       // A choice saved from the section wins over the packaged config, so a reader
       // who cannot edit cordis.patch.yml can still decide what the phone reaches.
       const settingsPath = join(cfg.dataDir, 'settings.json')
@@ -322,17 +336,36 @@ export function apply(ctx: Context, raw: Config = {}): void {
         tunnel: cfg.tunnelMode,
         tunnelName: cfg.tunnelName,
         hostname: cfg.hostname,
+        allowFullAccess: cfg.allowFullAccess,
       })
-
-      const listenHost = (): string => (settings.lan ? '0.0.0.0' : '127.0.0.1')
-      let front: FrontHandle = await startFront({
-        gatewayUrl,
+      const gateway = new MobileGateway({
+        dshUrl: hostOrigin,
         devices,
-        password,
-        port: cfg.port,
-        host: listenHost(),
-        log: message => log(message),
+        cookie,
+        cookieProvider: mintCookie,
+        allowFullAccess: () => settings.allowFullAccess,
       })
+      const { url: gatewayUrl } = await gateway.start()
+      log(`gateway listening at ${gatewayUrl}`)
+
+      const hostFor = (lan: boolean): string => (lan ? '0.0.0.0' : '127.0.0.1')
+      const listenHost = (): string => hostFor(settings.lan)
+      // Shared across rebinds so a LAN toggle does not reset a guesser's lock.
+      const authLimit = new AuthRateLimit()
+      // An external tunnel's headers are unknown, so only Cloudflare's own is trusted.
+      const forwardedFor = cfg.publicUrlFile === '' ? 'cloudflare' : 'proxy'
+      const openFront = (port: number, host: string): Promise<FrontHandle> =>
+        startFront({
+          gatewayUrl,
+          devices,
+          password,
+          port,
+          host,
+          limit: authLimit,
+          forwardedFor,
+          log: message => log(message),
+        })
+      let front: FrontHandle = await openFront(cfg.port, listenHost())
       let lanAddress = settings.lan ? pickLanAddress() : null
       log(`front listening on ${listenHost()}:${String(front.port)}`)
 
@@ -343,19 +376,28 @@ export function apply(ctx: Context, raw: Config = {}): void {
        * opens a new one on the same port. The tunnel is reattached to the new port
        * because its forward is fixed to the old one.
        */
-      const rebindFront = async (): Promise<void> => {
+      const rebindFront = async (lan: boolean): Promise<void> => {
         const previous = front.port
+        const previousHost = listenHost()
+        const nextHost = hostFor(lan)
         await front.close()
-        front = await startFront({
-          gatewayUrl,
-          devices,
-          password,
-          port: previous,
-          host: listenHost(),
-          log: message => log(message),
-        })
-        lanAddress = settings.lan ? pickLanAddress() : null
-        log(`front rebound to ${listenHost()}:${String(front.port)}`)
+        try {
+          front = await openFront(previous, nextHost)
+        } catch (error) {
+          // Put the old listener back so the phones already paired keep working; the
+          // caller leaves the saved choice unchanged.
+          try {
+            front = await openFront(previous, previousHost)
+          } catch (restoreError) {
+            warn(
+              `front could not be restored on ${previousHost}:${String(previous)}: ${restoreError instanceof Error ? restoreError.message : String(restoreError)}`,
+            )
+          }
+          const reason = error instanceof Error ? error.message : String(error)
+          throw new Error(`无法在端口 ${String(previous)} 上切换监听地址（${reason}），已保留原来的设置。`)
+        }
+        lanAddress = lan ? pickLanAddress() : null
+        log(`front rebound to ${nextHost}:${String(front.port)}`)
       }
 
       // Publish the section state before the tunnel: the LAN address and the
@@ -363,7 +405,17 @@ export function apply(ctx: Context, raw: Config = {}): void {
       // not meet "still starting" while cloudflared waits on a dead edge.
       let tunnel: TunnelHandle | undefined
       let tunnelError: string | null = null
-      let tunnelStarting = false
+      /**
+       * Bumped whenever the wanted tunnel changes. A start that finishes under an
+       * older generation was asked for something no longer wanted and is stopped.
+       */
+      let tunnelGeneration = 0
+      /** Generation of the start in flight, if any. */
+      let tunnelStarting: number | undefined
+      /** Set when the plugin stops, so a late retry or start does not leave cloudflared behind. */
+      let disposed = false
+      /** The tunnel currently serving, or undefined when it never started or has exited. */
+      const liveTunnel = (): TunnelHandle | undefined => (tunnel?.isRunning() === true ? tunnel : undefined)
 
       /**
        * Address published by the reverse tunnel that lives outside this plugin.
@@ -377,7 +429,9 @@ export function apply(ctx: Context, raw: Config = {}): void {
         if (cfg.publicUrlFile === '') return null
         try {
           const value = readFileSync(cfg.publicUrlFile, 'utf8').trim()
-          return /^https?:\/\//.test(value) ? value : null
+          // The phone refuses public plain http, so an http address here would only
+          // produce a QR code that cannot pair.
+          return /^https:\/\/[^\s/]+/.test(value) ? value : null
         } catch {
           return null
         }
@@ -385,14 +439,17 @@ export function apply(ctx: Context, raw: Config = {}): void {
 
       const publishStatus = (): void => {
         const status = {
-          publicUrl: tunnel?.publicUrl ?? externalPublicUrl(),
+          publicUrl: liveTunnel()?.publicUrl ?? externalPublicUrl(),
           lanUrl: lanAddress === null ? null : `http://${lanAddress}:${String(front.port)}`,
-          password: password.value,
           frontPort: front.port,
           tunnelError,
           updatedAt: new Date().toISOString(),
         }
-        writeFileSync(join(cfg.dataDir, 'status.json'), JSON.stringify(status, null, 2), { mode: 0o600 })
+        // The password is not written here: the settings page reads it on demand, and
+        // a status file is the kind of thing that ends up in a bug report.
+        const statusPath = join(cfg.dataDir, 'status.json')
+        writeFileSync(statusPath, JSON.stringify(status, null, 2), { mode: 0o600 })
+        chmodSync(statusPath, 0o600)
       }
 
       /**
@@ -403,14 +460,28 @@ export function apply(ctx: Context, raw: Config = {}): void {
        * retry twice cannot spawn two cloudflared processes.
        */
       const connectTunnel = async (): Promise<void> => {
-        if (settings.tunnel === 'off' || tunnelStarting) return
-        tunnelStarting = true
+        if (settings.tunnel === 'off' || disposed) return
+        const generation = tunnelGeneration
+        if (tunnelStarting === generation) return
+        tunnelStarting = generation
         try {
           // The edge registration retries several connections; a healthy start took
           // about 40 seconds here. The attempt runs in the background, so a slow
           // success costs nothing but a late address.
           const timeoutMs = 90_000
-          const next =
+          let started: TunnelHandle | undefined
+          // A tunnel that dies after it came up is dropped and replaced, so the QR
+          // never carries an address that stopped answering.
+          const onExit = (message: string): void => {
+            if (started === undefined || tunnel !== started) return
+            tunnel = undefined
+            tunnelError = message
+            warn(`tunnel stopped: ${message}`)
+            publishStatus()
+            const retry = setTimeout(() => void connectTunnel(), 5_000)
+            retry.unref?.()
+          }
+          started =
             settings.tunnel === 'named'
               ? await startNamedTunnel({
                   name: settings.tunnelName,
@@ -418,17 +489,25 @@ export function apply(ctx: Context, raw: Config = {}): void {
                   port: front.port,
                   log,
                   timeoutMs,
+                  onExit,
                 })
-              : await startTunnel({ port: front.port, log, timeoutMs })
+              : await startTunnel({ port: front.port, log, timeoutMs, onExit })
+          if (generation !== tunnelGeneration || disposed) {
+            // The owner changed or disabled the tunnel while this one was starting.
+            started.stop()
+            return
+          }
           tunnel?.stop()
-          tunnel = next
+          tunnel = started
           tunnelError = null
-          log(`public address ${next.publicUrl}`)
+          log(`public address ${started.publicUrl}`)
         } catch (error) {
-          tunnelError = error instanceof Error ? error.message : String(error)
-          warn(`tunnel unavailable: ${tunnelError}`)
+          if (generation === tunnelGeneration) {
+            tunnelError = error instanceof Error ? error.message : String(error)
+            warn(`tunnel unavailable: ${tunnelError}`)
+          }
         } finally {
-          tunnelStarting = false
+          if (tunnelStarting === generation) tunnelStarting = undefined
           publishStatus()
         }
       }
@@ -448,13 +527,16 @@ export function apply(ctx: Context, raw: Config = {}): void {
           next.tunnel !== settings.tunnel ||
           next.tunnelName !== settings.tunnelName ||
           next.hostname !== settings.hostname
-        settings = next
-        writeSettings(settingsPath, settings)
         if (lanChanged) {
-          await rebindFront()
+          // Rebind before saving: a port that cannot be rebound leaves both the
+          // listener and the stored choice as they were, and the error reaches the page.
+          await rebindFront(next.lan)
           // The tunnel forwards to a fixed port, so a rebind keeps it valid.
         }
+        settings = next
+        writeSettings(settingsPath, settings)
         if (tunnelChanged) {
+          tunnelGeneration += 1
           tunnel?.stop()
           tunnel = undefined
           tunnelError = null
@@ -468,19 +550,21 @@ export function apply(ctx: Context, raw: Config = {}): void {
       }
 
       settingsSectionState = {
-        publicUrl: () => tunnel?.publicUrl ?? externalPublicUrl(),
+        publicUrl: () => liveTunnel()?.publicUrl ?? externalPublicUrl(),
         lanUrl: () => (lanAddress === null ? null : `http://${lanAddress}:${String(front.port)}`),
         hostname: () => (settings.hostname === '' ? null : settings.hostname),
         password,
         devices,
-        tunnelRunning: () => tunnel !== undefined,
-        tunnelConnected: () => tunnel !== undefined,
+        // Running covers a start still waiting on the edge; connected means it serves now.
+        tunnelRunning: () => tunnelStarting !== undefined || liveTunnel() !== undefined,
+        tunnelConnected: () => liveTunnel() !== undefined,
         tunnelError: () => tunnelError,
         settings: () => settings,
         frontPort: front.port,
         createPairing: label => gateway.createPairing(label),
         restartTunnel: connectTunnel,
         applySettings,
+        disconnectDevices: () => gateway.disconnectInactiveDevices(),
       }
 
       publishStatus()
@@ -488,11 +572,13 @@ export function apply(ctx: Context, raw: Config = {}): void {
       // A blocked edge usually clears on its own. Keep trying in the background so
       // a transient failure does not require restarting the whole application.
       const tunnelRetry = setInterval(() => {
-        if (tunnel === undefined && !tunnelStarting) void connectTunnel()
+        if (liveTunnel() === undefined && tunnelStarting === undefined) void connectTunnel()
       }, 120_000)
       tunnelRetry.unref?.()
 
       ctx.effect(() => () => {
+        disposed = true
+        tunnelGeneration += 1
         clearInterval(tunnelRetry)
         tunnel?.stop()
         void front.close()

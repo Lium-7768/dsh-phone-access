@@ -27,6 +27,8 @@ export function MobileBridgeSection({ rpcCall, t }) {
   const [status, setStatus] = useState(null)
   const [error, setError] = useState(false)
   const [revealed, setRevealed] = useState(false)
+  // The polled status never carries the password; it is read only when shown or copied.
+  const [password, setPassword] = useState(null)
   const [copied, setCopied] = useState('')
   const [busy, setBusy] = useState(false)
   const [pairing, setPairing] = useState(null)
@@ -68,6 +70,31 @@ export function MobileBridgeSection({ rpcCall, t }) {
     return () => clearInterval(timer)
   }, [pairing])
 
+  const readPassword = async () => {
+    if (password !== null) return password
+    try {
+      const result = await rpcCall(BRIDGE_ENDPOINTS.revealPassword, {})
+      if (result?.ok !== true) return null
+      setPassword(result.value.password)
+      return result.value.password
+    } catch {
+      return null
+    }
+  }
+
+  const togglePassword = async () => {
+    if (revealed) {
+      setRevealed(false)
+      return
+    }
+    if ((await readPassword()) !== null) setRevealed(true)
+  }
+
+  const copyPassword = async () => {
+    const value = await readPassword()
+    if (value !== null) await copy(value, 'pw')
+  }
+
   const copy = async (value, tag) => {
     try {
       await navigator.clipboard.writeText(value)
@@ -104,9 +131,11 @@ export function MobileBridgeSection({ rpcCall, t }) {
     }
     setBusy(true)
     try {
-      const result = await rpcCall(BRIDGE_ENDPOINTS.setPassword, { password: candidate })
+      const revokeDevices = window.confirm(`${t('revokeAllConfirm')}\n\n${t('revokeAllConfirmBody')}`)
+      const result = await rpcCall(BRIDGE_ENDPOINTS.setPassword, { password: candidate, revokeDevices })
       if (result?.ok === true) {
         setPasswordDraft('')
+        setPassword(result.value.password)
         setRevealed(true)
         setPasswordNote({ kind: 'done', text: t('passwordSaved') })
         setTimeout(() => setPasswordNote({ kind: 'none', text: '' }), 2500)
@@ -125,9 +154,11 @@ export function MobileBridgeSection({ rpcCall, t }) {
     if (!window.confirm(`${t('rotateConfirm')}\n\n${t('rotateConfirmBody')}`)) return
     setBusy(true)
     try {
-      const result = await rpcCall(BRIDGE_ENDPOINTS.rotatePassword, {})
+      const revokeDevices = window.confirm(`${t('revokeAllConfirm')}\n\n${t('revokeAllConfirmBody')}`)
+      const result = await rpcCall(BRIDGE_ENDPOINTS.rotatePassword, { revokeDevices })
       if (result?.ok === true) {
         setPasswordDraft('')
+        setPassword(result.value.password)
         setRevealed(true)
         setPasswordNote({ kind: 'done', text: t('passwordSaved') })
         setTimeout(() => setPasswordNote({ kind: 'none', text: '' }), 2500)
@@ -329,15 +360,15 @@ export function MobileBridgeSection({ rpcCall, t }) {
         'div',
         { style: S.kv },
         h('span', { style: S.kvLabel }, t('passwordLabel')),
-        h('code', { style: S.kvValue }, revealed ? status.password : '•'.repeat(12)),
+        h('code', { style: S.kvValue }, revealed && password !== null ? password : '•'.repeat(12)),
         h(
           'button',
-          { type: 'button', style: S.ghost, onClick: () => setRevealed(value => !value) },
+          { type: 'button', style: S.ghost, onClick: () => void togglePassword() },
           revealed ? t('hide') : t('show'),
         ),
         h(
           'button',
-          { type: 'button', style: S.ghost, onClick: () => void copy(status.password, 'pw') },
+          { type: 'button', style: S.ghost, onClick: () => void copyPassword() },
           copied === 'pw' ? t('copied') : t('copy'),
         ),
       ),
@@ -447,6 +478,22 @@ export function MobileBridgeSection({ rpcCall, t }) {
                 ? t('capsTunnelQuickHint')
                 : t('capsTunnelNoneHint'),
           ),
+          h(
+            'div',
+            { style: S.kv },
+            h('span', { style: S.kvLabel }, t('capsFullAccess')),
+            h(
+              'label',
+              { style: S.switchRow },
+              h('input', {
+                type: 'checkbox',
+                checked: caps.allowFullAccess === true,
+                onChange: event => setCaps({ ...caps, allowFullAccess: event.target.checked }),
+              }),
+              h('span', { style: S.switchText }, caps.allowFullAccess === true ? t('capsOn') : t('capsOff')),
+            ),
+          ),
+          h('p', { style: S.footnote }, t('capsFullAccessHint')),
           h(
             'div',
             { style: S.buttonRow },

@@ -11,6 +11,7 @@ export declare const BRIDGE_RPC_CHANNEL: string
 /** Endpoints the settings section may call. */
 export declare const BRIDGE_ENDPOINTS: {
   readonly status: string
+  readonly revealPassword: string
   readonly rotatePassword: string
   readonly revokeDevice: string
   readonly createPairing: string

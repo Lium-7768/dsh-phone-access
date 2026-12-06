@@ -10,12 +10,21 @@ interface StoredDevice extends MobileDevice {
   tokenHash: Uint8Array
 }
 
+/** A credential unused this long stops working; the phone pairs again. */
+export const DEVICE_IDLE_EXPIRY_MS = 90 * 24 * 60 * 60 * 1_000
+
+/** `lastUsedAt` moves at most this often, so a busy phone does not rewrite the file per request. */
+const LAST_USED_RESOLUTION_MS = 60 * 60 * 1_000
+
 /** Keeps the active mobile-device allowlist in the desktop process. */
 export class MobileDeviceRegistry {
   readonly #devices = new Map<string, StoredDevice>()
 
   /** @param snapshots - Persisted public metadata and token hashes to restore. */
   constructor(snapshots: readonly MobileDeviceSnapshot[] = []) {
+    // Records written before 0.1.13 carry no `lastUsedAt`. Starting their idle clock
+    // now keeps a phone paired long ago, and used every day, from expiring on upgrade.
+    const loadedAt = new Date().toISOString()
     for (const snapshot of snapshots) {
       const hash = Buffer.from(snapshot.tokenHash, 'base64')
       if (hash.byteLength === 32 && snapshot.deviceId !== '' && snapshot.label !== '') {
@@ -24,6 +33,11 @@ export class MobileDeviceRegistry {
           label: snapshot.label,
           createdAt: snapshot.createdAt,
           ...(snapshot.revokedAt === undefined ? {} : { revokedAt: snapshot.revokedAt }),
+          // A stamp that does not parse restarts the idle clock rather than disabling it.
+          lastUsedAt:
+            typeof snapshot.lastUsedAt === 'string' && Number.isFinite(Date.parse(snapshot.lastUsedAt))
+              ? snapshot.lastUsedAt
+              : loadedAt,
           tokenHash: hash,
         })
       }
@@ -43,10 +57,12 @@ export class MobileDeviceRegistry {
     }
     const deviceId = randomBytes(18).toString('base64url')
     const accessToken = randomBytes(32).toString('base64url')
+    const now = new Date().toISOString()
     this.#devices.set(deviceId, {
       deviceId,
       label: normalizedLabel,
-      createdAt: new Date().toISOString(),
+      createdAt: now,
+      lastUsedAt: now,
       tokenHash: tokenHash(accessToken),
     })
     return { deviceId, accessToken }
@@ -58,6 +74,26 @@ export class MobileDeviceRegistry {
    */
   list(): readonly MobileDevice[] {
     return [...this.#devices.values()].map(publicDevice)
+  }
+
+  /**
+   * Counts devices whose credential still works.
+   * @returns Paired devices that are neither revoked nor idle-expired.
+   */
+  activeCount(): number {
+    let count = 0
+    for (const device of this.#devices.values()) if (isUsable(device)) count += 1
+    return count
+  }
+
+  /**
+   * Whether one device's credential still works.
+   * @param deviceId - Durable identifier of the device.
+   * @returns `true` while the device is paired, unrevoked and recently used.
+   */
+  isActive(deviceId: string): boolean {
+    const device = this.#devices.get(deviceId)
+    return device !== undefined && isUsable(device)
   }
 
   /**
@@ -81,6 +117,20 @@ export class MobileDeviceRegistry {
     if (device === undefined || device.revokedAt !== undefined) return false
     device.revokedAt = new Date().toISOString()
     return true
+  }
+
+  /**
+   * Revokes every paired device, for a password change that must sign all phones out.
+   * @returns How many devices were revoked.
+   */
+  revokeAll(): number {
+    let count = 0
+    for (const device of this.#devices.values()) {
+      if (device.revokedAt !== undefined) continue
+      device.revokedAt = new Date().toISOString()
+      count += 1
+    }
+    return count
   }
 
   /**
@@ -108,13 +158,35 @@ export class MobileDeviceRegistry {
     const [, deviceId, accessToken] = match
     if (deviceId === undefined || accessToken === undefined) return undefined
     const device = this.#devices.get(deviceId)
-    if (device === undefined || device.revokedAt !== undefined) return undefined
+    if (device === undefined || !isUsable(device)) return undefined
     const candidate = tokenHash(accessToken)
     if (candidate.byteLength !== device.tokenHash.byteLength || !timingSafeEqual(candidate, device.tokenHash))
       return undefined
+    const now = Date.now()
+    const last = Date.parse(device.lastUsedAt ?? '')
+    if (!Number.isFinite(last) || now - last >= LAST_USED_RESOLUTION_MS) {
+      device.lastUsedAt = new Date(now).toISOString()
+      this.touched()
+    }
     return publicDevice(device)
   }
+
+  /** Called after `lastUsedAt` moved; the persistent subclass writes the file. */
+  protected touched(): void {}
 }
+
+/**
+ * Whether a stored credential may still authenticate.
+ * @param device - Stored device record.
+ * @returns `false` once revoked or idle for longer than {@link DEVICE_IDLE_EXPIRY_MS}.
+ */
+function isUsable(device: StoredDevice): boolean {
+  if (device.revokedAt !== undefined) return false
+  const last = Date.parse(device.lastUsedAt ?? device.createdAt)
+  // An unreadable time fails closed: it must not turn into a credential that never expires.
+  return Number.isFinite(last) && Date.now() - last < DEVICE_IDLE_EXPIRY_MS
+}
+
 function tokenHash(value: string): Uint8Array {
   return createHash('sha256').update(value).digest()
 }
@@ -125,5 +197,6 @@ function publicDevice(device: StoredDevice): MobileDevice {
     label: device.label,
     createdAt: device.createdAt,
     ...(device.revokedAt === undefined ? {} : { revokedAt: device.revokedAt }),
+    ...(device.lastUsedAt === undefined ? {} : { lastUsedAt: device.lastUsedAt }),
   }
 }

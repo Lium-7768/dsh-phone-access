@@ -7,12 +7,19 @@
  * the user configuring it.
  */
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, rmSync } from 'node:fs'
+import { existsSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 
-/** Where a downloaded binary is kept when the system has none. */
+/** Where versions up to 0.1.12 downloaded a binary; still used when it is the only copy. */
 const CACHE_PATH = join(homedir(), '.dsh', 'mobile-bridge', 'cloudflared')
+
+/** Install locations a desktop app's trimmed PATH often misses. */
+const COMMON_LOCATIONS = ['/opt/homebrew/bin/cloudflared', '/usr/local/bin/cloudflared', '/usr/bin/cloudflared']
+
+/** What the settings page shows when no binary exists. */
+export const CLOUDFLARED_MISSING =
+  '未找到 cloudflared。请先安装（macOS：brew install cloudflared；其他系统见 Cloudflare 官方文档），再点「重新连接隧道」。'
 
 /** Official quick-tunnel host pattern. */
 const PUBLIC_URL = /https:\/\/[a-z0-9-]+\.trycloudflare\.com/
@@ -52,38 +59,71 @@ class OutputTail {
 export interface TunnelHandle {
   /** Public base URL, once cloudflared reported it. */
   publicUrl: string
+  /** Whether cloudflared is still running; false once it exited for any reason. */
+  isRunning: () => boolean
   /** Stop the tunnel. */
   stop: () => void
 }
 
 /**
- * Find a cloudflared binary, downloading one when the system has none.
+ * Wrap a cloudflared process that already reported its address.
+ *
+ * A tunnel that dies later (the edge dropped it, the machine slept, the process was
+ * killed) reports it through `onExit`, so the owner can bring a new one up instead
+ * of advertising an address that no longer answers.
+ *
+ * @param child - The running cloudflared process.
+ * @param publicUrl - Address it serves.
+ * @param tail - Its recent output, for the exit message.
+ * @param onExit - Called once when it exits without being asked to.
+ * @returns The handle.
+ */
+function runningTunnel(
+  child: ChildProcess,
+  publicUrl: string,
+  tail: OutputTail,
+  onExit: ((message: string) => void) | undefined,
+): TunnelHandle {
+  let running = child.exitCode === null && child.signalCode === null
+  let stopping = false
+  child.once('exit', code => {
+    running = false
+    if (!stopping) onExit?.(`cloudflared exited with ${String(code)}${tail.summary}`)
+  })
+  return {
+    publicUrl,
+    isRunning: () => running,
+    stop: () => {
+      stopping = true
+      child.kill('SIGTERM')
+    },
+  }
+}
+
+/**
+ * Find an installed cloudflared binary.
+ *
+ * Nothing is downloaded: an unpinned, unverified download would run whatever the
+ * release URL served at that moment, with the desktop user's rights. The owner
+ * installs cloudflared through a package manager that verifies it.
  *
  * @param log - Reports progress and failures.
  * @returns The binary path, or `undefined` when it cannot be provided.
  */
 export function resolveCloudflared(log: (message: string) => void): string | undefined {
-  const onPath = spawnSync('which', ['cloudflared'], { encoding: 'utf8' })
-  if (onPath.status === 0 && onPath.stdout.trim() !== '') return onPath.stdout.trim()
-  if (existsSync(CACHE_PATH)) return CACHE_PATH
-  log('cloudflared not found; downloading it once into ~/.dsh/mobile-bridge')
-  mkdirSync(join(homedir(), '.dsh', 'mobile-bridge'), { recursive: true })
-  const arch = process.arch === 'arm64' ? 'arm64' : 'amd64'
-  const url = `https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-darwin-${arch}.tgz`
-  const work = join(homedir(), '.dsh', 'mobile-bridge', 'cloudflared.tgz')
-  const download = spawnSync('curl', ['-fsSL', '--max-time', '180', '-o', work, url], { encoding: 'utf8' })
-  if (download.status !== 0) {
-    log(`could not download cloudflared: ${download.stderr.trim().slice(0, 200)}`)
-    return undefined
+  const windows = process.platform === 'win32'
+  const lookup = windows
+    ? spawnSync('where', ['cloudflared'], { encoding: 'utf8' })
+    : spawnSync('/bin/sh', ['-c', 'command -v cloudflared'], { encoding: 'utf8' })
+  const found = lookup.status === 0 ? lookup.stdout.split(/\r?\n/)[0]?.trim() : undefined
+  if (found !== undefined && found !== '') return found
+  if (!windows) for (const candidate of COMMON_LOCATIONS) if (existsSync(candidate)) return candidate
+  if (existsSync(CACHE_PATH)) {
+    log('using the cloudflared an earlier version downloaded; install it with a package manager to keep it updated')
+    return CACHE_PATH
   }
-  const extract = spawnSync('tar', ['-xzf', work, '-C', join(homedir(), '.dsh', 'mobile-bridge')], { encoding: 'utf8' })
-  rmSync(work, { force: true })
-  if (extract.status !== 0 || !existsSync(CACHE_PATH)) {
-    log(`could not unpack cloudflared: ${extract.stderr.trim().slice(0, 200)}`)
-    return undefined
-  }
-  chmodSync(CACHE_PATH, 0o755)
-  return CACHE_PATH
+  log('cloudflared is not installed')
+  return undefined
 }
 
 /**
@@ -97,9 +137,11 @@ export async function startTunnel(options: {
   port: number
   log: (message: string) => void
   timeoutMs?: number
+  /** Called when the tunnel exits after it came up. */
+  onExit?: (message: string) => void
 }): Promise<TunnelHandle> {
   const binary = resolveCloudflared(options.log)
-  if (binary === undefined) throw new Error('cloudflared is unavailable')
+  if (binary === undefined) throw new Error(CLOUDFLARED_MISSING)
   const child: ChildProcess = spawn(
     binary,
     ['tunnel', '--no-autoupdate', '--url', `http://127.0.0.1:${options.port}`],
@@ -130,12 +172,7 @@ export async function startTunnel(options: {
     child.kill('SIGTERM')
     throw error
   })
-  return {
-    publicUrl,
-    stop: () => {
-      child.kill('SIGTERM')
-    },
-  }
+  return runningTunnel(child, publicUrl, tail, options.onExit)
 }
 
 /** A named tunnel, bound to a hostname in the account instead of a random one. */
@@ -150,6 +187,8 @@ export interface NamedTunnelOptions {
   log: (message: string) => void
   /** How long to wait for the first registered connection. */
   timeoutMs?: number
+  /** Called when the tunnel exits after it came up. */
+  onExit?: (message: string) => void
 }
 
 /**
@@ -164,8 +203,14 @@ export interface NamedTunnelOptions {
  * @throws {Error} When cloudflared exits or never connects.
  */
 export async function startNamedTunnel(options: NamedTunnelOptions): Promise<TunnelHandle> {
+  // The name is a cloudflared argument; a leading `-` would turn it into a flag.
+  if (!/^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(options.name)) throw new Error('隧道名称无效。')
+  // The hostname becomes the address the phone pairs with; without it the QR would
+  // carry `https://` and nothing else.
+  if (!/^[a-z0-9][a-z0-9.-]*\.[a-z0-9-]+$/i.test(options.hostname))
+    throw new Error('命名隧道需要填写已绑定的域名（例如 phone.example.com）。')
   const binary = resolveCloudflared(options.log)
-  if (binary === undefined) throw new Error('cloudflared is unavailable')
+  if (binary === undefined) throw new Error(CLOUDFLARED_MISSING)
   const child: ChildProcess = spawn(
     binary,
     ['tunnel', '--no-autoupdate', '--url', `http://127.0.0.1:${options.port}`, 'run', options.name],
@@ -194,10 +239,5 @@ export async function startNamedTunnel(options: NamedTunnelOptions): Promise<Tun
     child.kill('SIGTERM')
     throw error
   })
-  return {
-    publicUrl: `https://${options.hostname}`,
-    stop: () => {
-      child.kill('SIGTERM')
-    },
-  }
+  return runningTunnel(child, `https://${options.hostname}`, tail, options.onExit)
 }

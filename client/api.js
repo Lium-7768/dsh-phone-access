@@ -17,6 +17,7 @@ export const BRIDGE_RPC_CHANNEL = '/dsh-mobile-bridge'
 /** Endpoints the settings section may call. */
 export const BRIDGE_ENDPOINTS = Object.freeze({
   status: 'bridge.status',
+  revealPassword: 'bridge.revealPassword',
   rotatePassword: 'bridge.rotatePassword',
   revokeDevice: 'bridge.revokeDevice',
   createPairing: 'bridge.createPairing',

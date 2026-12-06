@@ -22,12 +22,15 @@
       config:
         enabled: true
         port: 0
-        # quick | named. A quick tunnel prints a fresh trycloudflare.com address
-        # on every start; a named tunnel keeps one.
-        tunnel: quick
+        # off | quick | named. Off by default: a public address is opened only
+        # after the owner turns it on in Settings → 手机访问. A quick tunnel prints
+        # a fresh trycloudflare.com address on every start; a named tunnel keeps one.
+        tunnel: 'off'
         # Set with `tunnel: named`.
         tunnelName: ''
         hostname: ''
+        # Let a paired phone switch to 完全访问 or point a session at a new directory.
+        allowFullAccess: false
         # Holds the password, the paired-device list, and the published status.
         # Empty uses ~/.dsh/mobile-bridge.
         dataDir: ''

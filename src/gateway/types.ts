@@ -4,6 +4,8 @@ export interface MobileDevice {
   label: string
   createdAt: string
   revokedAt?: string
+  /** Last authenticated request, recorded at most once an hour. */
+  lastUsedAt?: string
 }
 
 /** One short-lived, out-of-band device credential returned after desktop approval. */
@@ -15,7 +17,6 @@ export interface MobileDeviceCredential {
 /** A stable response emitted by the Mobile Gateway. */
 export interface MobileResponse<T> {
   contractVersion: 1
-  dshUrl: string
   data: T
 }
 

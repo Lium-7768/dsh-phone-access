@@ -42,6 +42,15 @@ export interface MobileGatewayOptions {
   cookieProvider?: () => Promise<string | undefined>
   /** Durable paired-device registry; a new registry is created when omitted. */
   devices?: MobileDeviceRegistry
+  /**
+   * Whether a phone may raise its own reach: choose 完全访问 (as a default or per
+   * session), start a session in an arbitrary directory, or add a workspace.
+   *
+   * Read on every request so the desktop owner's choice applies immediately.
+   * Omitted means never: a stolen phone credential then reaches only what the
+   * desktop already exposed.
+   */
+  allowFullAccess?: () => boolean
   /** Listener host; only loopback addresses are accepted. */
   host?: string
   /** Listener port; `0` selects an available local port. */
@@ -106,6 +115,8 @@ function requireDshUrl(options: MobileGatewayOptions): string {
 const LOOPBACK_HOST = '127.0.0.1'
 // Supports up to four compressed image blocks while still bounding one paired-device request.
 const MAX_BODY_BYTES = 12 * 1024 * 1024
+// The unauthenticated pairing route only ever receives two short strings.
+const MAX_PAIRING_BODY_BYTES = 16 * 1024
 const MAX_PROMPT_IMAGES = 4
 const MAX_PROMPT_TEXT_CHARS = 100_000
 const MAX_IMAGE_BASE64_CHARS = 3 * 1024 * 1024
@@ -113,6 +124,27 @@ const MAX_SESSION_SEARCH_CHARS = 500
 const IMAGE_MEDIA_TYPES = new Set(['image/gif', 'image/jpeg', 'image/png', 'image/webp'])
 const PAIRING_TTL_MS = 5 * 60 * 1_000
 const MAX_SUBSCRIPTION_BUFFER_EVENTS = 256
+/** Paired devices allowed at once, matching the password route's limit. */
+const MAX_ACTIVE_DEVICES = 20
+/**
+ * Unsent SSE bytes one phone may hold. A phone on a slow link that falls this far
+ * behind is disconnected; it reconnects and resynchronises instead of growing the
+ * desktop's memory without bound.
+ */
+const MAX_SSE_BUFFERED_BYTES = 4 * 1024 * 1024
+/** Permission presets a phone may always choose; anything else needs `allowFullAccess`. */
+const PHONE_SAFE_PERMISSIONS = new Set(['read-only', 'workspace-write'])
+/** Shown when the desktop has not allowed the phone to widen its reach. */
+const FULL_ACCESS_DENIED =
+  '桌面端没有允许手机开启「完全访问」。如需使用，请在桌面端「设置 → 手机访问 → 连接方式」里打开「允许手机提升权限」。'
+/** Shown when the phone asks for a directory the desktop has not opened as a workspace. */
+const DIRECTORY_DENIED =
+  '手机只能在已有工作区里新建会话。如需使用其他目录，请先在桌面端添加工作区，或在「手机访问」里打开「允许手机提升权限」。'
+/** Shown when the phone tries to rewrite an agent preset instead of choosing one. */
+const AGENT_PRESET_DENIED =
+  '手机只能切换默认 Agent 模式，不能修改预设内容。如需修改，请在桌面端操作，或在「手机访问」里打开「允许手机提升权限」。'
+/** Keys that name a working directory inside a forwarded request; each must be an existing workspace. */
+const DIRECTORY_KEYS = new Set(['cwd', 'path', 'directory', 'workingDirectory', 'workspacePath'])
 
 type PendingPairing = {
   label: string
@@ -266,12 +298,22 @@ function viewOf(state: HostReadState): { completionFailed?: boolean; completionU
   return unread ? { completionUnread: true, completionFailed: state.failed } : { completionUnread: false }
 }
 
-const MOBILE_WRITABLE_SETTINGS = new Set(['ui-theme', 'locale', 'ui-conversation', 'agent-presets', 'permission'])
+// `ui-chat` holds the transcript presentation the phone's settings page edits; without
+// it those saves were refused with "only on the desktop".
+const MOBILE_WRITABLE_SETTINGS = new Set([
+  'ui-theme',
+  'locale',
+  'ui-conversation',
+  'ui-chat',
+  'agent-presets',
+  'permission',
+])
 
 /** Provides a narrow HTTP API for paired native clients over one local DSH runtime. */
 export class MobileGateway {
   readonly #dsh: MobileWireClient
   readonly #devices: MobileDeviceRegistry
+  readonly #allowFullAccess: () => boolean
   readonly #host: string
   readonly #port: number
   #server: Server | undefined
@@ -320,6 +362,7 @@ export class MobileGateway {
   /** @param options - Loopback DSH and local listener configuration. */
   constructor(options: MobileGatewayOptions) {
     this.#devices = options.devices ?? new MobileDeviceRegistry()
+    this.#allowFullAccess = options.allowFullAccess ?? (() => false)
     this.#dsh =
       options.wireClient ?? new DshLoopbackClient(requireDshUrl(options), options.cookie, options.cookieProvider)
     this.#host = options.host ?? LOOPBACK_HOST
@@ -434,6 +477,8 @@ export class MobileGateway {
     const candidate = pairingSecretHash(pairingSecret)
     if (candidate.byteLength !== pairing.secretHash.byteLength || !timingSafeEqual(candidate, pairing.secretHash))
       throw new GatewayHttpError('unauthorized', '配对码无效，请重新扫描桌面端二维码。')
+    if (this.#devices.activeCount() >= MAX_ACTIVE_DEVICES)
+      throw new GatewayHttpError('bad-request', '已配对的设备太多，请先在桌面端「手机访问」里移除不用的设备。')
     this.#pairings.delete(pairingId)
     return this.#devices.create(pairing.label)
   }
@@ -452,7 +497,21 @@ export class MobileGateway {
    * @returns `true` when an existing device was revoked.
    */
   revokeDevice(deviceId: string): boolean {
-    return this.#devices.revoke(deviceId)
+    const revoked = this.#devices.revoke(deviceId)
+    this.disconnectInactiveDevices()
+    return revoked
+  }
+
+  /**
+   * Ends the live streams of every device whose credential no longer works.
+   *
+   * Authentication is checked per request, so a revoked phone's open SSE stream
+   * would otherwise keep receiving events until it reconnected on its own.
+   */
+  disconnectInactiveDevices(): void {
+    for (const client of [...this.#eventClients.values()]) {
+      if (!this.#devices.isActive(client.deviceId)) this.#closeEventClient(client)
+    }
   }
 
   async #handle(request: IncomingMessage, response: ServerResponse): Promise<void> {
@@ -464,7 +523,7 @@ export class MobileGateway {
     if (request.method === 'POST' && url.pathname === '/v1/pairing/redeem') {
       if (request.headers['content-type'] !== 'application/json')
         throw new GatewayHttpError('bad-request', '配对请求必须使用 JSON。')
-      const body = await readJson(request)
+      const body = await readJson(request, MAX_PAIRING_BODY_BYTES)
       const pairingId = requireText(body.pairingId, '缺少配对标识。')
       const pairingSecret = requireText(body.pairingSecret, '缺少配对密钥。')
       writeJson(response, 200, await this.#response(this.redeemPairing(pairingId, pairingSecret)))
@@ -485,10 +544,19 @@ export class MobileGateway {
       return
     }
     const body = await readJson(request)
+    if (url.pathname === '/v1/devices/self/revoke') {
+      // "Forget this desktop" on the phone: the credential stops working here too,
+      // so a lost or reset phone does not leave a live token behind.
+      const revoked = this.#devices.revoke(device.deviceId)
+      writeJson(response, 200, await this.#response({ revoked }))
+      this.disconnectInactiveDevices()
+      return
+    }
     const subscription = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/subscriptions$/)
     if (subscription !== null) {
       const sessionId = decodePathSegment(subscription)
-      writeJson(response, 200, await this.#response(this.#createSessionSubscription(device.deviceId, sessionId, body)))
+      const created = await this.#createSessionSubscription(device.deviceId, sessionId, body)
+      writeJson(response, 200, await this.#response(created))
       return
     }
     const activation = url.pathname.match(/^\/v1\/subscriptions\/([^/]+)\/activate$/)
@@ -573,6 +641,8 @@ export class MobileGateway {
       const cwd = optionalText(body.cwd)
       if (workspaceId !== undefined && cwd !== undefined)
         throw new GatewayHttpError('bad-request', '新会话只能指定工作区或目录。')
+      if (cwd !== undefined && !this.#allowFullAccess() && !this.#isWorkspacePath(cwd))
+        throw new GatewayHttpError('bad-request', DIRECTORY_DENIED)
       const agentPreset = optionalText(body.agentPreset)
       const value = await this.#dsh.call<{ sessionId: string; agentPreset?: string }>('session/create', {
         request: {
@@ -592,6 +662,7 @@ export class MobileGateway {
       const ns = requireText(body.ns, '设置命名空间不能为空。')
       if (!MOBILE_WRITABLE_SETTINGS.has(ns)) throw new GatewayHttpError('bad-request', '此设置只能在桌面端修改。')
       const patch = requireObject(body.patch, '设置修改必须是 JSON 对象。')
+      this.#guardPermissionSetting(ns, patch)
       const expectedRevision = optionalRevision(body.expectedRevision)
       writeJson(
         response,
@@ -610,6 +681,7 @@ export class MobileGateway {
       const ns = requireText(body.ns, '设置命名空间不能为空。')
       if (!MOBILE_WRITABLE_SETTINGS.has(ns)) throw new GatewayHttpError('bad-request', '此设置只能在桌面端修改。')
       const ops = requireArray(body.ops, '设置修改操作必须是数组。')
+      this.#guardPermissionSetting(ns, ops)
       const expectedRevision = optionalRevision(body.expectedRevision)
       writeJson(
         response,
@@ -718,6 +790,7 @@ export class MobileGateway {
       if (requireSubagentMode(body.mode) !== 'continuable')
         throw new GatewayHttpError('bad-request', '只有可继续的子 Agent 可以接收消息。')
       const content = readPromptContent(body)
+      this.#guardPermissionCommand(content)
       const clientTimeZone = optionalText(body.clientTimeZone)
       writeJson(
         response,
@@ -835,11 +908,17 @@ export class MobileGateway {
     // Creating a task forwards the Host's own ScheduleCreateRequest: the gateway
     // only checks the two strings a client cannot omit, then lets the Host
     // validate the timing/target union and report its structured input errors.
+    if (url.pathname === '/v1/schedules/delete-inactive') {
+      writeJson(response, 200, await this.#response(await this.#dsh.call('schedule/deleteInactive', {})))
+      return
+    }
     if (url.pathname === '/v1/schedules/create') {
       const request = requireObject(body.request, '缺少任务内容。')
       const title = requireText(request.title, '任务名称不能为空。')
       const prompt = requireText(request.prompt, '任务指令不能为空。')
       if (request.timing === undefined) throw new GatewayHttpError('bad-request', '缺少任务时间规则。')
+      this.#guardPermissionCommand(prompt)
+      this.#guardDelegatedReach({ ...request, title: undefined, prompt: undefined })
       const forwarded = { ...request, title, prompt }
       writeJson(response, 200, await this.#response(await this.#dsh.call('schedule/create', { request: forwarded })))
       return
@@ -890,8 +969,10 @@ export class MobileGateway {
       const patch: Record<string, unknown> = {}
       if (rawPatch.title !== undefined) patch.title = requireText(rawPatch.title, '任务名称不能为空。')
       if (rawPatch.prompt !== undefined) patch.prompt = requireText(rawPatch.prompt, '任务指令不能为空。')
+      this.#guardPermissionCommand(patch.prompt)
       if (rawPatch.timing !== undefined) patch.timing = requireObject(rawPatch.timing, '任务时间规则无效。')
       if (rawPatch.target !== undefined) patch.target = requireObject(rawPatch.target, '任务执行位置无效。')
+      this.#guardDelegatedReach(patch.target)
       if (rawPatch.active !== undefined) {
         if (typeof rawPatch.active !== 'boolean') throw new GatewayHttpError('bad-request', '任务状态参数无效。')
         patch.active = rawPatch.active
@@ -1002,6 +1083,7 @@ export class MobileGateway {
     // Creating a Workspace needs a directory the Host can open; the phone
     // supplies its path and the Host validates that it exists and is readable.
     if (url.pathname === '/v1/workspaces/create') {
+      if (!this.#allowFullAccess()) throw new GatewayHttpError('bad-request', DIRECTORY_DENIED)
       const path = requireText(body.path, '工作区路径不能为空。')
       writeJson(response, 200, await this.#response(await this.#dsh.call('workspace/create', { request: { path } })))
       return
@@ -1089,8 +1171,8 @@ export class MobileGateway {
     }
     const attachment = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/attachments\/([^/]+)$/)
     if (attachment !== null) {
-      const sessionId = decodeURIComponent(attachment[1] ?? '')
-      const attachmentId = decodeURIComponent(attachment[2] ?? '')
+      const sessionId = decodeSegment(attachment[1] ?? '', '附件路径无效。')
+      const attachmentId = decodeSegment(attachment[2] ?? '', '附件路径无效。')
       if (sessionId === '' || attachmentId === '') throw new GatewayHttpError('bad-request', '附件路径无效。')
       writeJson(
         response,
@@ -1101,10 +1183,11 @@ export class MobileGateway {
     }
     const updateQueue = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/queue\/([^/]+)$/)
     if (updateQueue !== null) {
-      const sessionId = decodeURIComponent(updateQueue[1] ?? '')
-      const itemId = decodeURIComponent(updateQueue[2] ?? '')
+      const sessionId = decodeSegment(updateQueue[1] ?? '', '队列路径无效。')
+      const itemId = decodeSegment(updateQueue[2] ?? '', '队列路径无效。')
       if (sessionId === '' || itemId === '') throw new GatewayHttpError('bad-request', '队列路径无效。')
       const action = requireObject(body.action, '队列操作不能为空。')
+      this.#guardPermissionCommand(action)
       writeJson(
         response,
         200,
@@ -1162,6 +1245,7 @@ export class MobileGateway {
     const prompt = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/messages$/)
     if (prompt !== null) {
       const content = readPromptContent(body)
+      this.#guardPermissionCommand(content)
       const clientTimeZone = optionalText(body.clientTimeZone)
       // `queue` waits for the running Turn; `steer` interrupts it. The phone chooses the
       // same behavior its composer setting names, and the desktop's own default is queue.
@@ -1885,11 +1969,19 @@ export class MobileGateway {
     }
   }
 
-  #createSessionSubscription(
+  /**
+   * Opens one session subscription for a device and returns its snapshot.
+   *
+   * When the phone reports the last sequence it applied, the snapshot carries the
+   * events after it, so a reconnect fills the gap instead of waiting for a history
+   * refresh. Live events that arrive while the snapshot is read are buffered and
+   * filtered against the snapshot's own watermark on activation.
+   */
+  async #createSessionSubscription(
     deviceId: string,
     sessionId: string,
     body: Record<string, unknown>,
-  ): Record<string, unknown> {
+  ): Promise<Record<string, unknown>> {
     const lastSeenSeq = optionalNonnegativeInteger(body.lastSeenSeq, '上次事件水位线必须是非负整数。') ?? 0
     const client = this.#findEventClient(deviceId)
     if (client === undefined) throw new GatewayHttpError('bad-request', '建立会话订阅前必须先连接移动实时事件流。')
@@ -1912,14 +2004,28 @@ export class MobileGateway {
     client.subscriptions.set(sessionId, subscription)
     this.#subscriptions.set(subscription.subscriptionId, subscription)
     this.#ensureFollow(sessionId)
+    let items: MobileHistoryItem[] = []
+    if (lastSeenSeq > 0) {
+      try {
+        const page = await this.#readHistoryPage({ kind: 'session', sessionId }, undefined, undefined)
+        items = page.items.filter(item => typeof item.seq === 'number' && item.seq > lastSeenSeq)
+        for (const item of items) {
+          if (item.seq !== undefined && item.seq > subscription.snapshotSeq) subscription.snapshotSeq = item.seq
+        }
+      } catch {
+        // Filling the gap is best effort: the phone still refreshes history after
+        // activation, and the live stream continues from the old watermark.
+        items = []
+      }
+    }
     const status = [...this.#pending.values()].some(item => item.sessionId === sessionId) ? 'waiting' : 'idle'
     return {
       subscriptionId: subscription.subscriptionId,
       activationToken: subscription.activationToken,
-      snapshotSeq: lastSeenSeq,
+      snapshotSeq: subscription.snapshotSeq,
       cutoverEventId: subscription.cutoverEventId.toString(),
       snapshot: {
-        items: [],
+        items,
         status,
         interactions: [...this.#pending.values()].filter(item => item.sessionId === sessionId),
         queue: { items: this.#queues.get(sessionId) ?? [] },
@@ -2071,8 +2177,12 @@ export class MobileGateway {
     const subscription = this.#subscriptions.get(subscriptionId)
     if (subscription === undefined || subscription.deviceId !== deviceId)
       throw new GatewayHttpError('not-found', '会话订阅不存在或已失效。')
-    if (!timingSafeEqual(Buffer.from(subscription.activationToken), Buffer.from(activationToken)))
-      throw new GatewayHttpError('unauthorized', '会话订阅激活令牌无效。')
+    // Compare digests: `timingSafeEqual` throws on unequal lengths, which turned a
+    // malformed token into a 502 instead of a rejection.
+    // Not `unauthorized`: that code (401) tells the phone its device credential is gone,
+    // and a stale activation token only means this one subscription must be redone.
+    if (!timingSafeEqual(pairingSecretHash(subscription.activationToken), pairingSecretHash(activationToken)))
+      throw new GatewayHttpError('bad-request', '会话订阅激活令牌无效。')
     if (subscription.snapshotSeq !== appliedSnapshotSeq)
       throw new GatewayHttpError('bad-request', '会话订阅快照水位线不匹配，请重新同步。')
     if (subscription.needsResync)
@@ -2093,6 +2203,11 @@ export class MobileGateway {
   }
 
   #openEventStream(response: ServerResponse, deviceId: string): void {
+    // One live stream per device. A phone that reconnects before the tunnel noticed
+    // the old socket die would otherwise have new subscriptions attached to the dead
+    // stream, showing "connected" while those sessions never update.
+    for (const existing of [...this.#eventClients.values()])
+      if (existing.deviceId === deviceId) this.#closeEventClient(existing)
     response.writeHead(200, {
       'cache-control': 'no-cache, no-transform',
       connection: 'keep-alive',
@@ -2109,14 +2224,30 @@ export class MobileGateway {
       payload: {},
       snapshot: true,
     })
-    response.once('close', () => {
-      this.#eventClients.delete(response)
-      for (const subscription of client.subscriptions.values())
-        if (this.#subscriptions.get(subscription.subscriptionId) === subscription)
-          this.#subscriptions.delete(subscription.subscriptionId)
-      for (const sessionId of new Set([...client.subscriptions.keys()])) this.#releaseFollowIfUnused(sessionId)
-      if (this.#eventClients.size === 0) this.#stopEventHeartbeat()
-    })
+    response.once('close', () => this.#releaseEventClient(client))
+  }
+
+  /**
+   * Forgets one event client and the subscriptions it owned. Safe to call twice.
+   * @param client - The client whose stream ended or is being closed.
+   */
+  #releaseEventClient(client: MobileEventClient): void {
+    if (this.#eventClients.get(client.response) !== client) return
+    this.#eventClients.delete(client.response)
+    for (const subscription of client.subscriptions.values())
+      if (this.#subscriptions.get(subscription.subscriptionId) === subscription)
+        this.#subscriptions.delete(subscription.subscriptionId)
+    for (const sessionId of new Set([...client.subscriptions.keys()])) this.#releaseFollowIfUnused(sessionId)
+    if (this.#eventClients.size === 0) this.#stopEventHeartbeat()
+  }
+
+  /**
+   * Ends one event client's stream now, releasing its state first.
+   * @param client - The client to close.
+   */
+  #closeEventClient(client: MobileEventClient): void {
+    this.#releaseEventClient(client)
+    client.response.destroy()
   }
 
   /** Aborts one session follow stream when no subscription still needs it. */
@@ -2173,7 +2304,7 @@ export class MobileGateway {
   #startEventHeartbeat(): void {
     if (this.#eventHeartbeat !== undefined) return
     const heartbeat = setInterval(() => {
-      for (const client of this.#eventClients.values()) client.response.write(': heartbeat\n\n')
+      for (const client of [...this.#eventClients.values()]) this.#writeRaw(client.response, ': heartbeat\n\n')
     }, 2_500)
     heartbeat.unref()
     this.#eventHeartbeat = heartbeat
@@ -2186,7 +2317,111 @@ export class MobileGateway {
   }
 
   #writeStreamEvent(response: ServerResponse, event: MobileStreamEvent): void {
-    response.write(`id: ${event.eventId}\nevent: message\ndata: ${JSON.stringify(event)}\n\n`)
+    this.#writeRaw(response, `id: ${event.eventId}\nevent: message\ndata: ${JSON.stringify(event)}\n\n`)
+  }
+
+  /**
+   * Writes to one SSE stream, dropping a client that has fallen too far behind.
+   * @param response - The stream to write.
+   * @param text - One complete SSE frame or comment.
+   */
+  #writeRaw(response: ServerResponse, text: string): void {
+    if (response.destroyed || response.writableEnded) return
+    response.write(text)
+    if (response.writableLength <= MAX_SSE_BUFFERED_BYTES) return
+    const client = this.#eventClients.get(response)
+    if (client !== undefined) this.#closeEventClient(client)
+    else response.destroy()
+  }
+
+  /**
+   * Refuses a phone's attempt to make 完全访问 the default permission preset,
+   * unless the desktop owner allowed it.
+   *
+   * @param ns - Settings namespace being written.
+   * @param change - The patch object or mutate operations.
+   * @throws {GatewayHttpError} When the change names a preset the phone may not choose.
+   */
+  #guardPermissionSetting(ns: string, change: unknown): void {
+    if (this.#allowFullAccess()) return
+    if (ns !== 'permission' && ns !== 'agent-presets') return
+    // Allowlist, not denylist: the phone's own settings page writes exactly one key in
+    // each of these namespaces. Rules, preset bodies and mutate operations have no
+    // fixed shape the gateway could vet, so they stay a desktop-only change.
+    const denied = ns === 'permission' ? FULL_ACCESS_DENIED : AGENT_PRESET_DENIED
+    if (change === null || typeof change !== 'object' || Array.isArray(change))
+      throw new GatewayHttpError('bad-request', denied)
+    const record = change as Record<string, unknown>
+    const allowedKey = ns === 'permission' ? 'defaultPreset' : 'default'
+    if (Object.keys(record).some(key => key !== allowedKey)) throw new GatewayHttpError('bad-request', denied)
+    const value = record[allowedKey]
+    if (value === undefined) return
+    if (typeof value !== 'string') throw new GatewayHttpError('bad-request', denied)
+    if (ns === 'permission' && !PHONE_SAFE_PERMISSIONS.has(value))
+      throw new GatewayHttpError('bad-request', FULL_ACCESS_DENIED)
+  }
+
+  /**
+   * Refuses a forwarded request that would run somewhere the phone may not choose:
+   * a directory that is not already a workspace, or the 完全访问 preset. Used for
+   * schedule requests, whose target shape the Host owns and the gateway forwards.
+   *
+   * @param value - The request or target object, already stripped of free text.
+   * @throws {GatewayHttpError} When it names an unknown directory or the full-access preset.
+   */
+  #guardDelegatedReach(value: unknown): void {
+    if (value === undefined || this.#allowFullAccess()) return
+    const visit = (node: unknown): void => {
+      if (Array.isArray(node)) {
+        node.forEach(visit)
+        return
+      }
+      if (node === null || typeof node !== 'object') {
+        if (typeof node === 'string' && node.toLowerCase() === 'danger-full-access')
+          throw new GatewayHttpError('bad-request', FULL_ACCESS_DENIED)
+        return
+      }
+      for (const [key, child] of Object.entries(node as Record<string, unknown>)) {
+        if (DIRECTORY_KEYS.has(key) && child !== undefined) {
+          if (typeof child !== 'string' || !this.#isWorkspacePath(child))
+            throw new GatewayHttpError('bad-request', DIRECTORY_DENIED)
+        }
+        visit(child)
+      }
+    }
+    visit(value)
+  }
+
+  /**
+   * Refuses a `/permission <preset>` command that would widen the session's
+   * permissions, unless the desktop owner allowed it. Reading the current preset
+   * (`/permission` alone) and the two safe presets always pass.
+   *
+   * @param value - Prompt content, a queue action, or a task prompt.
+   * @throws {GatewayHttpError} When the text switches to a preset the phone may not choose.
+   */
+  #guardPermissionCommand(value: unknown): void {
+    if (this.#allowFullAccess()) return
+    for (const text of stringsIn(value)) {
+      for (const match of text.matchAll(/(?:^|\n)[ \t]*\/permission\b[ \t]*(\S*)/gi)) {
+        const preset = (match[1] ?? '').toLowerCase()
+        if (preset !== '' && !PHONE_SAFE_PERMISSIONS.has(preset))
+          throw new GatewayHttpError('bad-request', FULL_ACCESS_DENIED)
+      }
+    }
+  }
+
+  /**
+   * Whether a directory is already one of the desktop's workspaces.
+   *
+   * @param path - Directory the phone named.
+   * @returns `true` when the desktop already opened it as a workspace.
+   */
+  #isWorkspacePath(path: string): boolean {
+    const normalized = trimTrailingSeparators(path)
+    return (this.#workspaces.items ?? []).some(
+      workspace => workspace.path !== undefined && trimTrailingSeparators(workspace.path) === normalized,
+    )
   }
 
   #prunePairings(): void {
@@ -2199,7 +2434,7 @@ export class MobileGateway {
   // Every caller awaits this wrapper, and typescript/await-thenable rejects returning the value bare.
   // oxlint-disable-next-line typescript/require-await
   async #response<T>(data: T): Promise<MobileResponse<T>> {
-    return { contractVersion: 1, dshUrl: this.#status?.url ?? '', data }
+    return { contractVersion: 1, data }
   }
 }
 
@@ -2212,13 +2447,13 @@ class GatewayHttpError extends Error {
   }
 }
 
-async function readJson(request: IncomingMessage): Promise<Record<string, unknown>> {
+async function readJson(request: IncomingMessage, limit = MAX_BODY_BYTES): Promise<Record<string, unknown>> {
   const chunks: Buffer[] = []
   let total = 0
   for await (const chunk of request as AsyncIterable<unknown>) {
     const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as string | Uint8Array)
     total += buffer.byteLength
-    if (total > MAX_BODY_BYTES) throw new GatewayHttpError('bad-request', '请求体过大。')
+    if (total > limit) throw new GatewayHttpError('bad-request', '请求体过大。')
     chunks.push(buffer)
   }
   try {
@@ -2240,6 +2475,10 @@ function writeJson(response: ServerResponse, status: number, body: unknown): voi
 }
 
 function writeError(response: ServerResponse, error: MobileGatewayError): void {
+  if (response.headersSent) {
+    response.destroy()
+    return
+  }
   const status =
     error.code === 'unauthorized'
       ? 401
@@ -2247,7 +2486,12 @@ function writeError(response: ServerResponse, error: MobileGatewayError): void {
         ? 404
         : error.code === 'settings-conflict'
           ? 409
-          : error.code === 'bad-request' || error.code === 'forbidden' || error.code === 'agent-preset-locked'
+          : error.code === 'bad-request' ||
+              error.code === 'forbidden' ||
+              error.code === 'agent-preset-locked' ||
+              // The desktop answered and refused: retrying will not help, so this is
+              // not reported as "desktop unavailable".
+              error.code === 'upstream-rejected'
             ? 400
             : 502
   writeJson(response, status, { error })
@@ -2402,7 +2646,47 @@ function decodePathSegment(match: RegExpMatchArray): string {
 function decodePathSegmentAt(match: RegExpMatchArray, index: number, message: string): string {
   const segment = match[index]
   if (segment === undefined || segment === '') throw new GatewayHttpError('bad-request', message)
-  return decodeURIComponent(segment)
+  return decodeSegment(segment, message)
+}
+
+/**
+ * Decode one path segment, treating a malformed escape as a bad request.
+ *
+ * @param segment - Raw segment from the request path.
+ * @param message - Text for the rejection.
+ * @returns The decoded segment.
+ * @throws {GatewayHttpError} When the segment is not valid percent-encoding.
+ */
+function decodeSegment(segment: string, message: string): string {
+  try {
+    return decodeURIComponent(segment)
+  } catch {
+    throw new GatewayHttpError('bad-request', message)
+  }
+}
+
+/**
+ * Every string inside a JSON value, depth-first.
+ *
+ * @param value - Any decoded JSON value.
+ * @returns The strings it contains, including object values and array items.
+ */
+function stringsIn(value: unknown): string[] {
+  if (typeof value === 'string') return [value]
+  if (Array.isArray(value)) return value.flatMap(stringsIn)
+  if (value !== null && typeof value === 'object') return Object.values(value).flatMap(stringsIn)
+  return []
+}
+
+/**
+ * Drop trailing path separators so `/a/b/` and `/a/b` compare equal.
+ *
+ * @param path - A directory path.
+ * @returns The path without trailing separators, keeping a lone root.
+ */
+function trimTrailingSeparators(path: string): string {
+  const trimmed = path.trim().replace(/[\\/]+$/, '')
+  return trimmed === '' ? path.trim().slice(0, 1) : trimmed
 }
 
 function requireGoalRef(value: unknown): { id: string; revision: number } {

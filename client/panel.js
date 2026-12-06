@@ -46,6 +46,15 @@ export function PhonePanel({ rpcCall, t }) {
     return () => clearInterval(timer)
   }, [pairing])
 
+  const copyPassword = async () => {
+    try {
+      const result = await rpcCall(BRIDGE_ENDPOINTS.revealPassword, {})
+      if (result?.ok === true) await copy(result.value.password, 'pw')
+    } catch {
+      // Reading failed; the Settings page still shows the password.
+    }
+  }
+
   const copy = async (value, tag) => {
     try {
       await navigator.clipboard.writeText(value)
@@ -165,7 +174,7 @@ export function PhonePanel({ rpcCall, t }) {
         h('code', { style: S.code }, t('passwordHidden')),
         h(
           'button',
-          { type: 'button', style: S.ghost, onClick: () => void copy(status.password, 'pw') },
+          { type: 'button', style: S.ghost, onClick: () => void copyPassword() },
           copied === 'pw' ? t('copied') : t('copy'),
         ),
       ),

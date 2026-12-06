@@ -18,6 +18,9 @@ const LOCK_MS = 60_000
 /** Failures across all clients before the whole endpoint pauses. */
 const MAX_GLOBAL_FAILURES = 40
 
+/** Clients remembered at once; a flood of addresses must not grow the map without bound. */
+const MAX_TRACKED_CLIENTS = 5_000
+
 /** One client's failure record. */
 interface FailureRecord {
   count: number
@@ -112,6 +115,18 @@ export function passwordProblem(value: string): string | undefined {
   return undefined
 }
 
+/**
+ * Whether one check takes part in the endpoint-wide pause.
+ *
+ * The pause guards the password, which a person chooses. A pairing secret is 32
+ * random bytes nobody can guess, so pairing opts out: otherwise anyone who knows
+ * the public address could keep the whole endpoint paused and stop QR pairing.
+ */
+export interface RateLimitScope {
+  /** Defaults to true. */
+  global?: boolean
+}
+
 /** Tracks failures per client and across the endpoint. */
 export class AuthRateLimit {
   readonly #clients = new Map<string, FailureRecord>()
@@ -122,9 +137,9 @@ export class AuthRateLimit {
    * @param key - Client identifier, normally a remote address.
    * @returns Whether the client must wait.
    */
-  blocked(key: string): boolean {
+  blocked(key: string, options: RateLimitScope = {}): boolean {
     const now = Date.now()
-    if (now < this.#globalUntil) return true
+    if ((options.global ?? true) && now < this.#globalUntil) return true
     const record = this.#clients.get(key)
     return record !== undefined && now < record.until
   }
@@ -134,7 +149,7 @@ export class AuthRateLimit {
    *
    * @param key - Client identifier.
    */
-  fail(key: string): void {
+  fail(key: string, options: RateLimitScope = {}): void {
     const now = Date.now()
     const record = this.#clients.get(key) ?? { count: 0, until: 0 }
     record.count += 1
@@ -143,6 +158,8 @@ export class AuthRateLimit {
       record.count = 0
     }
     this.#clients.set(key, record)
+    this.#prune(now)
+    if (options.global === false) return
     this.#globalCount += 1
     if (this.#globalCount >= MAX_GLOBAL_FAILURES) {
       this.#globalUntil = now + LOCK_MS
@@ -157,6 +174,20 @@ export class AuthRateLimit {
    */
   succeed(key: string): void {
     this.#clients.delete(key)
+  }
+
+  /**
+   * Forget clients whose lock has lapsed once the table grows large.
+   *
+   * @param now - Current time in milliseconds.
+   */
+  #prune(now: number): void {
+    if (this.#clients.size <= MAX_TRACKED_CLIENTS) return
+    for (const [key, record] of this.#clients) {
+      if (record.until <= now) this.#clients.delete(key)
+    }
+    // Every entry still locked: the global pause already covers this flood.
+    if (this.#clients.size > MAX_TRACKED_CLIENTS) this.#clients.clear()
   }
 }
 

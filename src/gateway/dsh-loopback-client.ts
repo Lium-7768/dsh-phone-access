@@ -24,6 +24,12 @@ interface RpcResponse<T> {
  */
 const REMOTE_STREAM_MUX_PATH = '/api/remote.mux'
 
+/**
+ * Longest one unary call may take, body included. A Host that stops answering must
+ * not leave the phone's request, and the gateway socket behind it, open forever.
+ */
+const CALL_TIMEOUT_MS = 60_000
+
 const REMOTE_EVENT_ENDPOINT = '$events'
 const REMOTE_EVENT_RESULT_ENDPOINT = '$events/result'
 
@@ -46,6 +52,8 @@ export class DshLoopbackClient {
    * ends, so two streams must not share a credential.
    */
   #cookieProvider: (() => Promise<string | undefined>) | undefined
+  /** One refresh at a time: a burst of rejected calls must not mint a cookie each. */
+  #refreshing: Promise<string | undefined> | undefined
 
   /**
    * @param baseUrl - Loopback origin of the running host.
@@ -70,19 +78,38 @@ export class DshLoopbackClient {
    */
   async call<T>(endpoint: string, args: Record<string, unknown>): Promise<T> {
     const rpcId = randomUUID()
-    // The Remote route carries the endpoint in the path, and the descriptor
-    // expects its declared arguments under `_request`.
-    const response = await fetch(new URL(`/api/${endpoint}`, this.#baseUrl), {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        host: this.#baseUrl.host,
-        ...(this.#cookie === undefined ? {} : { cookie: this.#cookie }),
-      },
-      body: JSON.stringify({ type: 'client-request', rpcId, method: endpoint, payload: { args } }),
-    })
-    if (!response.ok) throw new DshLoopbackError('upstream-unavailable', `DSH returned HTTP ${response.status}.`)
-    const message = (await response.json()) as RpcResponse<T>
+    // A boot that could not obtain a cookie keeps trying on use instead of failing
+    // every call until the desktop restarts.
+    if (this.#cookie === undefined && this.#cookieProvider !== undefined) await this.#refreshCookie()
+    const signal = AbortSignal.timeout(CALL_TIMEOUT_MS)
+    const send = (): Promise<Response> =>
+      // The Remote route carries the endpoint in the path, and the descriptor
+      // expects its declared arguments under `_request`.
+      fetch(new URL(`/api/${endpoint}`, this.#baseUrl), {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          host: this.#baseUrl.host,
+          ...(this.#cookie === undefined ? {} : { cookie: this.#cookie }),
+        },
+        body: JSON.stringify({ type: 'client-request', rpcId, method: endpoint, payload: { args } }),
+        signal,
+      })
+    let message: RpcResponse<T>
+    try {
+      let response = await send()
+      // The cookie minted at boot can lapse (the host dropped that peer); mint a new one once.
+      if ((response.status === 401 || response.status === 403) && this.#cookieProvider !== undefined) {
+        await response.body?.cancel().catch(() => undefined)
+        if ((await this.#refreshCookie()) !== undefined) response = await send()
+      }
+      if (!response.ok) throw new DshLoopbackError('upstream-unavailable', `DSH returned HTTP ${response.status}.`)
+      message = (await response.json()) as RpcResponse<T>
+    } catch (error) {
+      if (error instanceof DshLoopbackError) throw error
+      if (signal.aborted) throw new DshLoopbackError('upstream-unavailable', `DSH did not answer ${endpoint} in time.`)
+      throw new DshLoopbackError('upstream-unavailable', error instanceof Error ? error.message : String(error))
+    }
     if (message.rpcId !== rpcId) {
       throw new DshLoopbackError('upstream-unavailable', 'DSH returned an invalid RPC response.')
     }
@@ -95,6 +122,23 @@ export class DshLoopbackClient {
       )
     }
     return message.result.value
+  }
+
+  /**
+   * Mint a fresh cookie for unary calls, sharing one attempt among concurrent callers.
+   * @returns The new cookie, or undefined when the host would not issue one.
+   */
+  async #refreshCookie(): Promise<string | undefined> {
+    const provider = this.#cookieProvider
+    if (provider === undefined) return undefined
+    this.#refreshing ??= provider()
+      .catch(() => undefined)
+      .finally(() => {
+        this.#refreshing = undefined
+      })
+    const fresh = await this.#refreshing
+    if (fresh !== undefined) this.#cookie = fresh
+    return fresh
   }
 
   /**
@@ -148,6 +192,10 @@ export class DshLoopbackClient {
       socket.once('open', resolve)
       socket.once('error', reject)
     })
+    // `ws` emits 'error' again after the socket opened (a reset, a malformed frame).
+    // With no listener left that would be an uncaught exception in the desktop process;
+    // the 'close' that follows already ends the stream.
+    socket.on('error', () => undefined)
     const streamId = randomUUID()
     const handleMessage = (data: WebSocket.Data): void => {
       const text = Array.isArray(data)

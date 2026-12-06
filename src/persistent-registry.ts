@@ -19,6 +19,14 @@ export class PersistentDeviceRegistry extends MobileDeviceRegistry {
   constructor(path: string) {
     super(load(path))
     this.#path = path
+    // Stamp records from before 0.1.13 once, so their idle clock survives restarts.
+    if (load(path).some(snapshot => snapshot.lastUsedAt === undefined)) {
+      try {
+        this.#flush()
+      } catch {
+        // An unwritable file keeps working from memory; the stamp is retried on use.
+      }
+    }
   }
 
   /**
@@ -46,6 +54,17 @@ export class PersistentDeviceRegistry extends MobileDeviceRegistry {
   }
 
   /**
+   * Revoke every device and persist the result.
+   *
+   * @returns How many devices were revoked.
+   */
+  override revokeAll(): number {
+    const count = super.revokeAll()
+    if (count > 0) this.#flush()
+    return count
+  }
+
+  /**
    * Drop one device record and persist the result.
    *
    * @param deviceId - Device to remove.
@@ -57,9 +76,18 @@ export class PersistentDeviceRegistry extends MobileDeviceRegistry {
     return removed
   }
 
+  /** Persist a moved `lastUsedAt`; the registry calls this at most hourly per device. */
+  protected override touched(): void {
+    try {
+      this.#flush()
+    } catch {
+      // A failed write only loses the usage stamp; authentication already succeeded.
+    }
+  }
+
   /** Write the current snapshot, readable only by the owner. */
   #flush(): void {
-    mkdirSync(dirname(this.#path), { recursive: true })
+    mkdirSync(dirname(this.#path), { recursive: true, mode: 0o700 })
     writeFileSync(this.#path, JSON.stringify(this.snapshot(), null, 2), { mode: 0o600 })
     chmodSync(this.#path, 0o600)
   }

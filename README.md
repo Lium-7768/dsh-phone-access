@@ -1,183 +1,68 @@
 # dsh-phone-access
 
-Reach this DeepSeek Harness desktop from the native mobile client — over the local
-network, a public tunnel, or both. A phone pairs by scanning a QR code and never
-types an address or a password.
+让手机 App（`deepseek-harness-mobile`）连接这台电脑上的 DeepSeek Harness 桌面端。
 
-## What it does
+## 它做什么
 
-Four parts, each owned here:
+| 部分 | 作用 |
+| --- | --- |
+| Gateway | 只监听本机（127.0.0.1），把桌面端的会话转成手机用的 `/v1/...` 接口 |
+| Front | 手机连的入口：处理密码登录，其余请求转给 Gateway |
+| 隧道（可选） | 用 Cloudflare 给 Front 一个公网 https 地址 |
+| 设置页 | 桌面端「设置 → 手机访问」：二维码、密码、连接方式、已配对设备 |
 
-- **Gateway** — projects sessions over the Remote wire (`@deepseek-ai/dsh-mobile-gateway`,
-  inlined from the source tree so this package does not depend on that branch).
-- **Front** — listens on loopback, answers `POST /v1/auth` with a password and
-  `POST /v1/pairing/redeem` with a one-time code, and forwards every other route to
-  the gateway.
-- **Tunnel** — a Cloudflare tunnel gives the front a public address: named (fixed
-  hostname) or quick (a fresh `trycloudflare.com` address per start).
-- **Section** — a Settings page showing the pairing QR, the credentials, the
-  connection choices, and the paired devices.
+## 快速开始
 
-The gateway keeps listening on loopback. `/api` in the current release admits only
-an authenticated peer, so the gateway's wire client carries the cookie the host
-mints from its launch token (`connection.authenticatedUrl`).
+1. 安装插件，打开桌面端「设置 → 手机访问」。
+2. 在「连接方式」里选一种：
+   - **局域网**：手机和电脑在同一个 Wi-Fi。连接不加密，只在可信网络使用。
+   - **公网隧道**：需要先安装 cloudflared（macOS：`brew install cloudflared`）。插件不会自动下载。
+3. 点「生成二维码」，用手机 App 扫码。二维码 5 分钟内有效，只能用一次。
 
-## 界面与交互
+也可以在手机上手动输入地址和密码。**公网地址必须是 https**，手机端会拒绝公网 http 地址。
 
-扫码配对、自定义密码、设备移除、连接方式的布局与交互说明见 [docs/UI.md](docs/UI.md)。
+## 默认值（都偏安全）
 
-## Choices
+| 设置 | 默认 | 说明 |
+| --- | --- | --- |
+| 公网隧道 | 关闭 | 需要时在设置页打开 |
+| 局域网 | 关闭 | |
+| 提升权限 | 关闭 | 关闭时，手机不能开「完全访问」，不能在新目录建会话或添加工作区 |
 
-Which paths a phone may use is a decision, not a build-time constant. The section
-writes it to `~/.dsh/mobile-bridge/settings.json`:
+设置页保存的选择存在 `~/.dsh/mobile-bridge/settings.json`，优先级高于 `cordis.patch.yml`。
 
-| Key          | Values                    | Effect                                                       |
-| ------------ | ------------------------- | ------------------------------------------------------------ |
-| `lan`        | `true` / `false`          | Bind the front to `0.0.0.0` so the same network can reach it |
-| `tunnel`     | `named` / `quick` / `off` | Which public tunnel runs                                     |
-| `tunnelName` | string                    | `cloudflared tunnel create` name, for `named`                |
-| `hostname`   | string                    | Public hostname routed to the named tunnel                   |
+## 安全要点
 
-**A saved choice wins over `cordis.patch.yml`.** The packaged config supplies the
-defaults a fresh install starts from; once the section saves, that file no longer
-decides these four keys. Editing `cordis.patch.yml` for `lan`/`tunnel` therefore
-appears to do nothing until `settings.json` is deleted.
+- **凭证**：手机拿到的是设备令牌，桌面端只存它的哈希。90 天不用自动失效，最多 20 台设备。
+- **移除设备**：在设置页移除后立即失效，正在连着的手机也会马上断开。手机上点「忘记此桌面端」也会通知桌面端作废令牌。
+- **改密码**：会询问是否同时让所有手机退出。如果怀疑密码泄露，选「确定」。
+- **限流**：同一来源连续 5 次登录或配对失败，锁 1 分钟；全部来源累计 40 次失败，整个入口暂停 1 分钟。
+- **文件**：`~/.dsh/mobile-bridge/` 目录和其中文件只有本人可读写。`status.json` 不再保存密码。
+- **入口校验**：只转发普通路径请求（`/xxx`），拒绝 `http://别的主机/...` 这类请求，防止被当成跳板访问其他服务。
 
-Applying a change rebinds the front (when `lan` changes) and restarts the tunnel
-(when the mode changes), without restarting the desktop application.
+## 数据文件
 
-## Where the values land
+`~/.dsh/mobile-bridge/`：
 
-`~/.dsh/mobile-bridge/` (owner-only):
+| 文件 | 内容 |
+| --- | --- |
+| `password` | 访问密码 |
+| `devices.json` | 已配对设备（名称、时间、令牌哈希） |
+| `settings.json` | 设置页保存的选择 |
+| `status.json` | 当前地址、端口、隧道错误（不含密码） |
 
-| File             | Holds                                                                          |
-| ---------------- | ------------------------------------------------------------------------------ |
-| `password`       | The access password: 32 random characters, or one the operator typed           |
-| `devices.json`   | Paired devices: id, label, creation time, token hash                           |
-| `status.json`    | Published public and LAN addresses, password, front port, last tunnel error    |
-| `settings.json`  | The choices above; absent until the section saves once                         |
-| `public-url.txt` | Only when `publicUrlFile` names it: an address published by an external tunnel |
+## 开发
 
-The address changes on every start of a quick tunnel, so read `status.json` (or the
-desktop log) rather than copying it into the app once. A named tunnel keeps its
-hostname across restarts.
+```bash
+npm run typecheck   # 类型检查
+npm test            # 路由测试 + 安全测试
+npm run verify      # 类型检查 + 打包 + 语法检查（npm pack 前自动执行）
+```
 
-## Pairing
+接口和手机端一一对应，改接口时请同时改 `deepseek-harness-mobile/src/api/mobile-api.ts`。
 
-Two ways, both ending in the same durable device credential:
+## 名字说明
 
-1. **Scan** — the section mints a one-time secret and draws it as a QR code. The
-   app reads `{ version, gatewayUrl, pairingId, pairingSecret, expiresAt }` and
-   posts it to `/v1/pairing/redeem`. Codes expire in five minutes and work once.
-2. **Type** — enter the address and password; `POST /v1/auth` answers with the same
-   `{ deviceId, accessToken }` envelope.
+npm 包名是 `dsh-phone-access`，代码仓库目录叫 `dsh-mobile-bridge`，两者是同一个东西。设置页内部的 RPC 通道沿用 `/dsh-mobile-bridge`。
 
-## Security
-
-| Layer        | What it does                                                                                                                                                                                                                   |
-| ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Transport    | Cloudflare terminates TLS; the tunnel reaches the front over loopback                                                                                                                                                          |
-| Entry        | Only `POST /v1/auth` and `/v1/pairing/redeem` are reachable without a credential; everything else needs a device bearer token                                                                                                  |
-| Password     | Constant-time compare; a requested password must be 16–128 characters with no whitespace                                                                                                                                       |
-| Pairing code | Five-minute TTL, single use, hashed at rest                                                                                                                                                                                    |
-| Rate limit   | Five failures per client lock that client for a minute; forty across all clients pause the endpoint for a minute. The client key comes from `cf-connecting-ip` **only when the peer is loopback** — a LAN peer cannot spoof it |
-| Devices      | Removing a device revokes its token before the record leaves the list                                                                                                                                                          |
-| Exposure     | `lan: false` keeps the front on loopback, so the tunnel is the only entry point                                                                                                                                                |
-
-The global failure counter can pause the endpoint for everyone, including the
-owner, for up to a minute. An already-paired phone is unaffected: its bearer token
-does not pass through `/v1/auth`.
-
-## Verified against a live host
-
-Run through a real `dsh web` instance on the same machine, through the plugin's
-front listener:
-
-| Route                          | Result                                                                                 |
-| ------------------------------ | -------------------------------------------------------------------------------------- |
-| `POST /v1/auth`                | 200 with `{ deviceId, accessToken }`; 401 on a wrong password; 429 after five failures |
-| `POST /v1/pairing/redeem`      | 200 on a fresh code; the same code fails on a second use                               |
-| `POST /v1/sessions/list`       | 200 with 326 real sessions                                                             |
-| `POST /v1/sessions/running`    | 200                                                                                    |
-| `POST /v1/sessions/:id/models` | 200                                                                                    |
-| `POST /v1/settings/describe`   | 200                                                                                    |
-| `GET /v1/events`               | 200 SSE stream: `gateway/ready` then heartbeats                                        |
-
-The QR payload is additionally checked by decoding the drawn code with an
-independent decoder (OpenCV) and comparing it to the string that was encoded.
-
-Two routes are still limited:
-
-- **History** — `session/page` requires `throughSeq`, which the gateway reads from
-  the `session/follow` opening frame. That frame's cursor field does not map in
-  the current release, so the page call is rejected.
-- **Search** — the host answers `session search is disabled: this deployment
-configures the session-query…`, so a profile without session-query refuses it.
-  That is a deployment setting, not a bridge defect.
-
-## Limits worth knowing
-
-- A quick tunnel changes its address on every reconnect; use a named tunnel for a
-  stable one.
-- `cloudflared` needs its edge connection to reach `*.argotunnel.com` and
-  `*.cloudflare.com` directly. A transparent proxy that captures those flows breaks
-  the tunnel; route them direct.
-- A free Apple ID's install expires after seven days; that is a signing limit, not
-  a bridge limit.
-
-### Goal, task and archive controls
-
-Paired clients can read the live goal (including process-local activation) with `POST /v1/sessions/:id/goal/read` and create one with `POST /v1/sessions/:id/goal/create` using `{ "objective": "..." }`. Existing edit/pause/resume/clear routes retain the desktop compare-and-set reference. Goal creation and reads forward to `goals/create` and `goals/get`; no second goal store is introduced.
-
-Run `npm run test:goals` to verify the HTTP boundary with a synthetic desktop wire. Rebuild and update the installed phone-access plugin before using these routes from a newer mobile client.
-
-The task catalog is available through `POST /v1/schedules/catalog`. Versioned pause/resume/delete use `/v1/schedules/:id/:action` with `expectedUpdatedAt`; these forward only the corresponding `schedule/edit` operations. Archived sessions can be restored through `POST /v1/sessions/:id/unarchive`. All routes require paired-device authorization. The synthetic HTTP boundary check covers these routes as well as goals.
-Slash-command discovery is available through `POST /v1/sessions/:id/commands`, which forwards `commands/list` and returns `{ items }` of the Host's `CommandDescriptor` records. The native `/` trigger menu needs it; without the route the phone can only send commands it already knows by name.
-
-Account reads are deliberately read-only: `POST /v1/account/profile` and `POST /v1/account/balance` forward `account/getProfile` and `account/getBalance` with the `{ version, locale, timezoneOffsetSeconds }` client metadata the Host requires. Sign-in, sign-out and bonus acknowledgement never cross the gateway, because its device credential carries no scope: a paired phone may read the balance but cannot change the account. Unknown `/v1/account/*` paths stay 404.
-
-## Background jobs, schedules and Workspaces
-
-- `POST /v1/sessions/:id/queue` and `POST /v1/sessions/:id/jobs` return `{ items }`
-  for one Session. The `session/control` baseline carries projections only, so
-  these snapshots come from two per-Session streams opened alongside
-  `session/follow`: `session/observeState` feeds the queue, `job/list` feeds the
-  job roster, and each also broadcasts `session/queue` / `session/jobs` frames to
-  subscribed devices. When no stream has cached a value yet, the route performs
-  one direct read (`session/state`, or the opening `job/list` frame) so a polling
-  REST client still sees live data.
-- `POST /v1/sessions/:id/jobs/:jobId/kill` forwards `job/kill`, so a job shown in
-  the activity panel can also be stopped from it.
-- `POST /v1/schedules/create` forwards `schedule/create` with the Host's own
-  `ScheduleCreateRequest` (`title`, `prompt`, `timing` and optional `target`).
-  `POST /v1/schedules/:id/run`, `/view` and `/history` forward `schedule/run`,
-  `schedule/view` and `schedule/history`. The gateway checks only the fields a
-  client cannot omit; the Host validates the typed timing and target unions and
-  returns its structured input errors.
-- `POST /v1/sessions/:id/pin` and `/unpin` forward `workspace/pinSession` and
-  `workspace/unpinSession`. Pinning is registry-global: the `workspace/follow`
-  stream publishes the whole pinned set, which `/v1/sessions/list` now reports
-  as `pinnedSessionIds` alongside `workspaces` and `archivedSessionIds`.
-- `POST /v1/workspaces/create` forwards `workspace/create` with a `path`.
-
-## Sub-agents
-
-`POST /v1/sessions/:id/subagents` lists one parent's direct children. No
-`subagents/list` Remote exists in the current Host, so the gateway reads the
-`subagentCatalog` projection through `session/projections` and adds the one fact
-the projection does not carry: `activity` from `session/list` `running`. A child
-whose `mode` is neither `one-shot` nor `continuable` is reported as
-`{ kind: 'diagnostic', reason: 'unsupported' }` rather than dropped.
-
-`POST /v1/sessions/:parentId/subagents/:childId/interrupt` forwards
-`subagents/interruptByUser` with `{ childSessionId }`. The parent segment is
-decoded for validation only; the Host authorizes the interrupt on the child's own
-Session. `mode` must be `continuable`.
-
-## Development
-
-`npm run typecheck` checks every TypeScript source under `src/`; no type
-information is shipped, but the check catches drift against the Host's wire
-shapes. `npm run format:check` and `npm run test:goals` are the other two gates.
-`npm run verify` runs typecheck, the esbuild bundle and a Node syntax check in
-that order, and `prepack` invokes it so a stale bundle cannot be published.
+更新内容见 [CHANGELOG.md](CHANGELOG.md)。界面说明见 [docs/UI.md](docs/UI.md)。
