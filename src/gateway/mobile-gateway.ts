@@ -1,5 +1,7 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
+import { promisify } from 'node:util'
+import { brotliCompress, constants as zlibConstants, gzip } from 'node:zlib'
 import { DshLoopbackClient, DshLoopbackError } from './dsh-loopback-client.ts'
 import { MobileDeviceRegistry } from './device-registry.ts'
 import type {
@@ -387,8 +389,12 @@ export class MobileGateway {
   async start(): Promise<MobileGatewayStatus> {
     if (this.#status !== undefined) return this.#status
     const server = createServer((request, response) => {
+      const acceptEncoding = request.headers['accept-encoding']
+      if (typeof acceptEncoding === 'string' && acceptEncoding !== '') {
+        responseAcceptEncoding.set(response, acceptEncoding)
+      }
       void this.#handle(request, response).catch((error: unknown) => {
-        writeError(response, toGatewayError(error))
+        void writeError(response, toGatewayError(error))
       })
     })
     await new Promise<void>((resolve, reject) => {
@@ -523,7 +529,7 @@ export class MobileGateway {
 
   async #handle(request: IncomingMessage, response: ServerResponse): Promise<void> {
     if (request.method === 'GET' && request.url === '/v1/health') {
-      writeJson(response, 200, { contractVersion: 1, status: 'ok' })
+      await writeJson(response, 200, { contractVersion: 1, status: 'ok' })
       return
     }
     const url = new URL(request.url ?? '/', 'http://mobile-gateway.local')
@@ -533,12 +539,12 @@ export class MobileGateway {
       const body = await readJson(request, MAX_PAIRING_BODY_BYTES)
       const pairingId = requireText(body.pairingId, '缺少配对标识。')
       const pairingSecret = requireText(body.pairingSecret, '缺少配对密钥。')
-      writeJson(response, 200, await this.#response(this.redeemPairing(pairingId, pairingSecret)))
+      await writeJson(response, 200, await this.#response(this.redeemPairing(pairingId, pairingSecret)))
       return
     }
     const device = this.#devices.authenticate(request.headers.authorization)
     if (device === undefined) {
-      writeError(response, { code: 'unauthorized', message: '需要已配对的移动设备凭据。' })
+      await writeError(response, { code: 'unauthorized', message: '需要已配对的移动设备凭据。' })
       return
     }
     if (request.method === 'GET' && url.pathname === '/v1/events') {
@@ -547,7 +553,7 @@ export class MobileGateway {
       return
     }
     if (request.method !== 'POST' || request.headers['content-type'] !== 'application/json') {
-      writeError(response, { code: 'bad-request', message: '移动端 API 请求必须使用 JSON POST。' })
+      await writeError(response, { code: 'bad-request', message: '移动端 API 请求必须使用 JSON POST。' })
       return
     }
     const body = await readJson(request)
@@ -555,7 +561,7 @@ export class MobileGateway {
       // "Forget this desktop" on the phone: the credential stops working here too,
       // so a lost or reset phone does not leave a live token behind.
       const revoked = this.#devices.revoke(device.deviceId)
-      writeJson(response, 200, await this.#response({ revoked }))
+      await writeJson(response, 200, await this.#response({ revoked }))
       this.disconnectInactiveDevices()
       return
     }
@@ -563,7 +569,7 @@ export class MobileGateway {
     if (subscription !== null) {
       const sessionId = decodePathSegment(subscription)
       const created = await this.#createSessionSubscription(device.deviceId, sessionId, body)
-      writeJson(response, 200, await this.#response(created))
+      await writeJson(response, 200, await this.#response(created))
       return
     }
     const activation = url.pathname.match(/^\/v1\/subscriptions\/([^/]+)\/activate$/)
@@ -578,7 +584,7 @@ export class MobileGateway {
         activationToken,
         appliedSnapshotSeq,
       )
-      writeJson(response, 200, await this.#response(subscription))
+      await writeJson(response, 200, await this.#response(subscription))
       return
     }
     const pending = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/interactions$/)
@@ -586,19 +592,23 @@ export class MobileGateway {
       this.#ensureUpstream()
       const sessionId = decodePathSegment(pending)
       const items = [...this.#pending.values()].filter(item => item.sessionId === sessionId)
-      writeJson(response, 200, await this.#response({ items }))
+      await writeJson(response, 200, await this.#response({ items }))
       return
     }
     if (url.pathname === '/v1/sessions/search') {
       const query = requireText(body.query, '搜索词不能为空。')
       if (query.length > MAX_SESSION_SEARCH_CHARS || query.includes('\0'))
         throw new GatewayHttpError('bad-request', '搜索词无效或过长。')
-      writeJson(response, 200, await this.#response(await this.#dsh.call('session/search', { request: { query } })))
+      await writeJson(
+        response,
+        200,
+        await this.#response(await this.#dsh.call('session/search', { request: { query } })),
+      )
       return
     }
     if (url.pathname === '/v1/sessions/running') {
       const summary = await this.#dsh.call<DshSessionList>('session/list', { _request: {} })
-      writeJson(
+      await writeJson(
         response,
         200,
         await this.#response({
@@ -613,7 +623,7 @@ export class MobileGateway {
         this.#dsh.call<DshSessionList>('session/list', { _request: {} }),
         Promise.resolve(this.#workspaces),
       ])
-      writeJson(
+      await writeJson(
         response,
         200,
         await this.#response({
@@ -641,7 +651,7 @@ export class MobileGateway {
       const sessionId = requireText(body.sessionId, '缺少会话标识。')
       const read = body.read !== false
       await this.#markRead(sessionId, read)
-      writeJson(response, 200, await this.#response({ sessionId, completionUnread: !read }))
+      await writeJson(response, 200, await this.#response({ sessionId, completionUnread: !read }))
       return
     }
     if (url.pathname === '/v1/sessions/create') {
@@ -659,11 +669,11 @@ export class MobileGateway {
           ...(agentPreset === undefined ? {} : { agentPreset }),
         },
       })
-      writeJson(response, 200, await this.#response(value))
+      await writeJson(response, 200, await this.#response(value))
       return
     }
     if (url.pathname === '/v1/settings/describe') {
-      writeJson(response, 200, await this.#response(await this.#dsh.call('settings/describe', {})))
+      await writeJson(response, 200, await this.#response(await this.#dsh.call('settings/describe', {})))
       return
     }
     if (url.pathname === '/v1/settings/update') {
@@ -672,7 +682,7 @@ export class MobileGateway {
       const patch = requireObject(body.patch, '设置修改必须是 JSON 对象。')
       this.#guardPermissionSetting(ns, patch)
       const expectedRevision = optionalRevision(body.expectedRevision)
-      writeJson(
+      await writeJson(
         response,
         200,
         await this.#response(
@@ -691,7 +701,7 @@ export class MobileGateway {
       const ops = requireArray(body.ops, '设置修改操作必须是数组。')
       this.#guardPermissionSetting(ns, ops)
       const expectedRevision = optionalRevision(body.expectedRevision)
-      writeJson(
+      await writeJson(
         response,
         200,
         await this.#response(
@@ -706,17 +716,21 @@ export class MobileGateway {
     }
     if (url.pathname === '/v1/llm/providers') {
       const providers = await this.#dsh.call('llm/listConfigurableProviders', {})
-      writeJson(response, 200, await this.#response({ providers }))
+      await writeJson(response, 200, await this.#response({ providers }))
       return
     }
     if (url.pathname === '/v1/llm/models') {
       const catalog = await this.#dsh.call<DshModelCatalog>('session/modelCatalog', {})
-      writeJson(response, 200, await this.#response({ groups: catalog.groups ?? [], failures: catalog.failures ?? [] }))
+      await writeJson(
+        response,
+        200,
+        await this.#response({ groups: catalog.groups ?? [], failures: catalog.failures ?? [] }),
+      )
       return
     }
     if (url.pathname === '/v1/agent-presets/list') {
       const roster = await this.#dsh.call<{ presets?: unknown; authorable?: boolean }>('agentPresets/list', {})
-      writeJson(
+      await writeJson(
         response,
         200,
         await this.#response({
@@ -738,7 +752,7 @@ export class MobileGateway {
         description?: unknown
       }>('agentPresets/read', { agentPreset })
       const content = typeof document.content === 'string' ? document.content : ''
-      writeJson(
+      await writeJson(
         response,
         200,
         await this.#response({
@@ -754,14 +768,14 @@ export class MobileGateway {
     if (queueSnapshot !== null) {
       this.#ensureUpstream()
       const sessionId = decodePathSegment(queueSnapshot)
-      writeJson(response, 200, await this.#response({ items: await this.#readQueue(sessionId) }))
+      await writeJson(response, 200, await this.#response({ items: await this.#readQueue(sessionId) }))
       return
     }
     const jobs = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/jobs$/)
     if (jobs !== null) {
       this.#ensureUpstream()
       const sessionId = decodePathSegment(jobs)
-      writeJson(response, 200, await this.#response({ items: await this.#readJobs(sessionId) }))
+      await writeJson(response, 200, await this.#response({ items: await this.#readJobs(sessionId) }))
       return
     }
     // A job that shows up in the activity panel must also be stoppable from it.
@@ -769,7 +783,7 @@ export class MobileGateway {
     if (killJob !== null) {
       const sessionId = decodePathSegment(killJob)
       const jobId = decodePathSegmentAt(killJob, 2, '后台任务路径无效。')
-      writeJson(
+      await writeJson(
         response,
         200,
         await this.#response(await this.#dsh.call('job/kill', { request: { sessionId, jobId } })),
@@ -788,7 +802,7 @@ export class MobileGateway {
         beforeSeq,
         maxMessages,
       )
-      writeJson(response, 200, await this.#response(value))
+      await writeJson(response, 200, await this.#response(value))
       return
     }
     const promptSubagent = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/subagents\/([^/]+)\/messages$/)
@@ -800,7 +814,7 @@ export class MobileGateway {
       const content = readPromptContent(body)
       this.#guardPermissionCommand(content)
       const clientTimeZone = optionalText(body.clientTimeZone)
-      writeJson(
+      await writeJson(
         response,
         200,
         await this.#response(
@@ -828,7 +842,7 @@ export class MobileGateway {
       const childSessionId = decodePathSegmentAt(interruptSubagent, 2, '子 Agent 路径无效。')
       if (requireSubagentMode(body.mode) !== 'continuable')
         throw new GatewayHttpError('bad-request', '只有可继续的子 Agent 可以停止。')
-      writeJson(
+      await writeJson(
         response,
         200,
         await this.#response(await this.#dsh.call('subagents/interruptByUser', { childSessionId })),
@@ -843,7 +857,7 @@ export class MobileGateway {
       // projection does not carry.
       const parentSessionId = decodePathSegment(subagents)
       const payload = await this.#readSubagentCatalog(parentSessionId)
-      writeJson(response, 200, await this.#response(payload))
+      await writeJson(response, 200, await this.#response(payload))
       return
     }
     // Account reads stay read-only on purpose: the gateway has one bearer token
@@ -852,14 +866,14 @@ export class MobileGateway {
     if (url.pathname === '/v1/account/profile' || url.pathname === '/v1/account/balance') {
       const client = requireAccountClient(body.client)
       const endpoint = url.pathname.endsWith('/profile') ? 'account/getProfile' : 'account/getBalance'
-      writeJson(response, 200, await this.#response(await this.#dsh.call(endpoint, { client })))
+      await writeJson(response, 200, await this.#response(await this.#dsh.call(endpoint, { client })))
       return
     }
     // The `/` trigger menu needs the command descriptors the Host publishes for
     // one Session; without this the native client cannot discover commands.
     const commands = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/commands$/)
     if (commands !== null) {
-      writeJson(
+      await writeJson(
         response,
         200,
         await this.#response({
@@ -888,7 +902,7 @@ export class MobileGateway {
         line,
         submittedAttachments,
       })
-      writeJson(
+      await writeJson(
         response,
         200,
         await this.#response(
@@ -904,7 +918,7 @@ export class MobileGateway {
     // one a prompt line means.
     const skills = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/skills$/)
     if (skills !== null) {
-      writeJson(
+      await writeJson(
         response,
         200,
         await this.#response(
@@ -937,18 +951,18 @@ export class MobileGateway {
             throw cause
           }),
       ])
-      writeJson(response, 200, await this.#response({ files, sessions }))
+      await writeJson(response, 200, await this.#response({ files, sessions }))
       return
     }
     if (url.pathname === '/v1/schedules/catalog') {
-      writeJson(response, 200, await this.#response({ items: await this.#dsh.call('schedule/catalog', {}) }))
+      await writeJson(response, 200, await this.#response({ items: await this.#dsh.call('schedule/catalog', {}) }))
       return
     }
     // Creating a task forwards the Host's own ScheduleCreateRequest: the gateway
     // only checks the two strings a client cannot omit, then lets the Host
     // validate the timing/target union and report its structured input errors.
     if (url.pathname === '/v1/schedules/delete-inactive') {
-      writeJson(response, 200, await this.#response(await this.#dsh.call('schedule/deleteInactive', {})))
+      await writeJson(response, 200, await this.#response(await this.#dsh.call('schedule/deleteInactive', {})))
       return
     }
     if (url.pathname === '/v1/schedules/create') {
@@ -959,12 +973,16 @@ export class MobileGateway {
       this.#guardPermissionCommand(prompt)
       this.#guardDelegatedReach({ ...request, title: undefined, prompt: undefined })
       const forwarded = { ...request, title, prompt }
-      writeJson(response, 200, await this.#response(await this.#dsh.call('schedule/create', { request: forwarded })))
+      await writeJson(
+        response,
+        200,
+        await this.#response(await this.#dsh.call('schedule/create', { request: forwarded })),
+      )
       return
     }
     const scheduleRun = url.pathname.match(/^\/v1\/schedules\/([^/]+)\/run$/)
     if (scheduleRun !== null) {
-      writeJson(
+      await writeJson(
         response,
         200,
         await this.#response(await this.#dsh.call('schedule/run', { request: { id: decodePathSegment(scheduleRun) } })),
@@ -973,7 +991,7 @@ export class MobileGateway {
     }
     const scheduleView = url.pathname.match(/^\/v1\/schedules\/([^/]+)\/view$/)
     if (scheduleView !== null) {
-      writeJson(
+      await writeJson(
         response,
         200,
         await this.#response(
@@ -987,7 +1005,7 @@ export class MobileGateway {
       const request = requireObject(body.request, '缺少历史查询参数。')
       const limit = requirePositiveInteger(request.limit, '历史条数必须是正整数。')
       const before = optionalText(request.before)
-      writeJson(
+      await writeJson(
         response,
         200,
         await this.#response(
@@ -1017,7 +1035,7 @@ export class MobileGateway {
         patch.active = rawPatch.active
       }
       if (Object.keys(patch).length === 0) throw new GatewayHttpError('bad-request', '至少需要修改一项任务内容。')
-      writeJson(
+      await writeJson(
         response,
         200,
         await this.#response(
@@ -1036,19 +1054,19 @@ export class MobileGateway {
         schedule[2] === 'delete'
           ? { id, action: 'delete', expectedUpdatedAt }
           : { id, action: 'update', patch: { active: schedule[2] === 'resume' }, expectedUpdatedAt }
-      writeJson(response, 200, await this.#response(await this.#dsh.call('schedule/edit', { request })))
+      await writeJson(response, 200, await this.#response(await this.#dsh.call('schedule/edit', { request })))
       return
     }
     const readGoal = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/goal\/read$/)
     if (readGoal !== null) {
       const current = await this.#dsh.call('goals/get', { agentId: decodePathSegment(readGoal) })
-      writeJson(response, 200, await this.#response({ goal: current ?? null }))
+      await writeJson(response, 200, await this.#response({ goal: current ?? null }))
       return
     }
     const createGoal = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/goal\/create$/)
     if (createGoal !== null) {
       const objective = requireText(body.objective, '目标内容不能为空。')
-      writeJson(
+      await writeJson(
         response,
         200,
         await this.#response(
@@ -1068,7 +1086,7 @@ export class MobileGateway {
       const scopedArgs = { agentId: sessionId, ref } as Record<string, unknown>
       if (action === 'edit') {
         const objective = requireText(body.objective, '目标内容不能为空。')
-        writeJson(
+        await writeJson(
           response,
           200,
           await this.#response(await this.#dsh.call('goals/edit', { ...scopedArgs, request: { objective } })),
@@ -1076,7 +1094,7 @@ export class MobileGateway {
         return
       }
       if (action === 'pause' || action === 'resume' || action === 'clear') {
-        writeJson(response, 200, await this.#response(await this.#dsh.call(`goals/${action}`, scopedArgs)))
+        await writeJson(response, 200, await this.#response(await this.#dsh.call(`goals/${action}`, scopedArgs)))
         return
       }
       throw new GatewayHttpError('not-found', '未找到请求的移动端操作。')
@@ -1084,7 +1102,7 @@ export class MobileGateway {
     const renameWorkspace = url.pathname.match(/^\/v1\/workspaces\/([^/]+)\/rename$/)
     if (renameWorkspace !== null) {
       const title = requireText(body.title, '工作区名称不能为空。')
-      writeJson(
+      await writeJson(
         response,
         200,
         await this.#response(
@@ -1097,7 +1115,7 @@ export class MobileGateway {
     }
     const deleteWorkspace = url.pathname.match(/^\/v1\/workspaces\/([^/]+)\/delete$/)
     if (deleteWorkspace !== null) {
-      writeJson(
+      await writeJson(
         response,
         200,
         await this.#response(
@@ -1112,7 +1130,7 @@ export class MobileGateway {
     const pin = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/(pin|unpin)$/)
     if (pin !== null) {
       const endpoint = pin[2] === 'pin' ? 'workspace/pinSession' : 'workspace/unpinSession'
-      writeJson(
+      await writeJson(
         response,
         200,
         await this.#response(await this.#dsh.call(endpoint, { request: { sessionId: decodePathSegment(pin) } })),
@@ -1124,13 +1142,17 @@ export class MobileGateway {
     if (url.pathname === '/v1/workspaces/create') {
       if (!this.#allowFullAccess()) throw new GatewayHttpError('bad-request', DIRECTORY_DENIED)
       const path = requireText(body.path, '工作区路径不能为空。')
-      writeJson(response, 200, await this.#response(await this.#dsh.call('workspace/create', { request: { path } })))
+      await writeJson(
+        response,
+        200,
+        await this.#response(await this.#dsh.call('workspace/create', { request: { path } })),
+      )
       return
     }
     if (url.pathname === '/v1/workspaces/reorder') {
       const workspaceId = requireText(body.workspaceId, '工作区标识不能为空。')
       const beforeWorkspaceId = optionalText(body.beforeWorkspaceId)
-      writeJson(
+      await writeJson(
         response,
         200,
         await this.#response(
@@ -1149,7 +1171,7 @@ export class MobileGateway {
       const workspaceId = decodePathSegment(reorderWorkspaceSession)
       const sessionId = requireText(body.sessionId, '会话标识不能为空。')
       const beforeSessionId = optionalText(body.beforeSessionId)
-      writeJson(
+      await writeJson(
         response,
         200,
         await this.#response(
@@ -1173,7 +1195,17 @@ export class MobileGateway {
         beforeSeq,
         maxMessages,
       )
-      writeJson(response, 200, await this.#response(value))
+      await writeJson(response, 200, await this.#response(value))
+      return
+    }
+    const bootstrap = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/bootstrap$/)
+    if (bootstrap !== null) {
+      this.#ensureUpstream()
+      const sessionId = decodePathSegment(bootstrap)
+      const since = optionalNonnegativeInteger(body.since, '事件水位线必须是非负整数。') ?? 0
+      const maxMessages = optionalPositiveInteger(body.maxMessages, '历史消息数量必须是正整数。')
+      const payload = await this.#readSessionBootstrap(sessionId, since, maxMessages)
+      await writeJson(response, 200, await this.#response(payload))
       return
     }
     const events = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/events$/)
@@ -1181,7 +1213,7 @@ export class MobileGateway {
       const since = typeof body.since === 'number' && Number.isInteger(body.since) && body.since >= 0 ? body.since : 0
       const sessionId = decodePathSegment(events)
       const value = await this.#readHistoryPage({ kind: 'session', sessionId }, undefined, undefined)
-      const items = toMobileHistoryItems(value.events).filter(item => typeof item.seq !== 'number' || item.seq > since)
+      const items = value.items.filter(item => typeof item.seq !== 'number' || item.seq > since)
       const summary = await this.#dsh.call<DshSessionList>('session/list', { _request: {} })
       const running = summary.items?.some(item => item.sessionId === sessionId && item.running === true) === true
       const status = [...this.#pending.values()].some(item => item.sessionId === sessionId)
@@ -1189,13 +1221,13 @@ export class MobileGateway {
         : running
           ? 'running'
           : inferSessionStatus(items)
-      writeJson(response, 200, await this.#response({ since, items, status }))
+      await writeJson(response, 200, await this.#response({ since, items, status }))
       return
     }
     const rename = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/rename$/)
     if (rename !== null) {
       const title = requireText(body.title, '会话标题不能为空。')
-      writeJson(
+      await writeJson(
         response,
         200,
         await this.#response(
@@ -1207,7 +1239,7 @@ export class MobileGateway {
     const fork = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/fork$/)
     if (fork !== null) {
       const atSeq = optionalNonnegativeInteger(body.atSeq, '分叉位置必须是非负整数。')
-      writeJson(
+      await writeJson(
         response,
         200,
         await this.#response(
@@ -1223,7 +1255,7 @@ export class MobileGateway {
     }
     const unarchive = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/unarchive$/)
     if (unarchive !== null) {
-      writeJson(
+      await writeJson(
         response,
         200,
         await this.#response(
@@ -1236,7 +1268,7 @@ export class MobileGateway {
     }
     const archive = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/archive$/)
     if (archive !== null) {
-      writeJson(
+      await writeJson(
         response,
         200,
         await this.#response(
@@ -1250,7 +1282,7 @@ export class MobileGateway {
       const sessionId = decodeSegment(attachment[1] ?? '', '附件路径无效。')
       const attachmentId = decodeSegment(attachment[2] ?? '', '附件路径无效。')
       if (sessionId === '' || attachmentId === '') throw new GatewayHttpError('bad-request', '附件路径无效。')
-      writeJson(
+      await writeJson(
         response,
         200,
         await this.#response(await this.#dsh.call('session/attachment', { request: { sessionId, attachmentId } })),
@@ -1264,7 +1296,7 @@ export class MobileGateway {
       if (sessionId === '' || itemId === '') throw new GatewayHttpError('bad-request', '队列路径无效。')
       const action = requireObject(body.action, '队列操作不能为空。')
       this.#guardPermissionCommand(action)
-      writeJson(
+      await writeJson(
         response,
         200,
         await this.#response(await this.#dsh.call('session/updateQueue', { request: { sessionId, itemId, action } })),
@@ -1275,7 +1307,7 @@ export class MobileGateway {
     if (models !== null) {
       const sessionId = decodePathSegment(models)
       const catalog = await this.#dsh.call<DshModelCatalog>('session/modelCatalog', {})
-      writeJson(
+      await writeJson(
         response,
         200,
         await this.#response({
@@ -1292,7 +1324,7 @@ export class MobileGateway {
       const provider = requireText(body.provider, '模型提供方不能为空。')
       const model = requireText(body.model, '模型不能为空。')
       const reasoningEffort = optionalText(body.reasoningEffort)
-      writeJson(
+      await writeJson(
         response,
         200,
         await this.#response(
@@ -1315,7 +1347,7 @@ export class MobileGateway {
         agentId: decodePathSegment(selectPreset),
         agentPreset,
       })
-      writeJson(response, 200, await this.#response({ agentPreset: selected }))
+      await writeJson(response, 200, await this.#response({ agentPreset: selected }))
       return
     }
     const prompt = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/messages$/)
@@ -1326,7 +1358,7 @@ export class MobileGateway {
       // `queue` waits for the running Turn; `steer` interrupts it. The phone chooses the
       // same behavior its composer setting names, and the desktop's own default is queue.
       const mode = body.mode === 'steer' ? 'steer' : 'queue'
-      writeJson(
+      await writeJson(
         response,
         200,
         await this.#response(
@@ -1346,7 +1378,7 @@ export class MobileGateway {
     const continuation = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/continue$/)
     if (continuation !== null) {
       const clientTimeZone = optionalText(body.clientTimeZone)
-      writeJson(
+      await writeJson(
         response,
         200,
         await this.#response(
@@ -1365,7 +1397,7 @@ export class MobileGateway {
     }
     const cancellation = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/cancel$/)
     if (cancellation !== null) {
-      writeJson(
+      await writeJson(
         response,
         200,
         await this.#response(
@@ -1401,14 +1433,14 @@ export class MobileGateway {
               sessionId: interaction.sessionId,
             },
       )
-      writeJson(response, 200, await this.#response(receipt))
+      await writeJson(response, 200, await this.#response(receipt))
       return
     }
     const feedback = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/feedback\/(list|put|delete)$/)
     if (feedback !== null) {
       const action = feedback[2]
       if (action === 'list') {
-        writeJson(
+        await writeJson(
           response,
           200,
           await this.#response(
@@ -1426,7 +1458,7 @@ export class MobileGateway {
         if (rating === undefined) throw new GatewayHttpError('bad-request', '反馈评级无效。')
         const note = optionalText(body.note)
         const ifVersion = body.ifVersion === null || typeof body.ifVersion === 'string' ? body.ifVersion : undefined
-        writeJson(
+        await writeJson(
           response,
           200,
           await this.#response(
@@ -1446,7 +1478,7 @@ export class MobileGateway {
       const messageId = requireText(body.messageId, '消息标识不能为空。')
       const ifVersion = typeof body.ifVersion === 'string' ? body.ifVersion : undefined
       if (ifVersion === undefined) throw new GatewayHttpError('bad-request', '缺少反馈版本。')
-      writeJson(
+      await writeJson(
         response,
         200,
         await this.#response(
@@ -1457,7 +1489,7 @@ export class MobileGateway {
       )
       return
     }
-    writeError(response, { code: 'not-found', message: '未找到请求的移动端操作。' })
+    await writeError(response, { code: 'not-found', message: '未找到请求的移动端操作。' })
   }
 
   /**
@@ -1473,7 +1505,11 @@ export class MobileGateway {
     address: SessionAddress,
     beforeSeq: number | undefined,
     maxMessages: number | undefined,
-  ): Promise<{ events: DshHistoryRecord[]; hasMore?: boolean; projections?: unknown; items: MobileHistoryItem[] }> {
+  ): Promise<{
+    hasMore?: boolean
+    projections?: { asOfSeq?: number; values?: Record<string, unknown> }
+    items: MobileHistoryItem[]
+  }> {
     const controller = new AbortController()
     try {
       for await (const frame of this.#dsh.open(
@@ -1487,7 +1523,6 @@ export class MobileGateway {
         if (beforeSeq === undefined || typeof cursor !== 'number') {
           const opening = trimHistoryPage(snapshot.records ?? [], maxMessages)
           return {
-            events: opening.records,
             hasMore: opening.hasMore ?? snapshot.hasMore,
             ...(snapshot.projections === undefined ? {} : { projections: snapshot.projections }),
             items: toMobileHistoryItems(opening.records),
@@ -1498,7 +1533,6 @@ export class MobileGateway {
         })
         const trimmed = trimHistoryPage(page.records ?? [], maxMessages)
         return {
-          events: trimmed.records,
           hasMore: trimmed.hasMore ?? page.hasMore,
           ...(snapshot.projections === undefined ? {} : { projections: snapshot.projections }),
           items: toMobileHistoryItems(trimmed.records),
@@ -1511,13 +1545,71 @@ export class MobileGateway {
   }
 
   /**
+   * Reads the initial state one mobile conversation screen needs in a single round-trip,
+   * sharing one `session/follow` snapshot and one `session/list` lookup across slices.
+   */
+  async #readSessionBootstrap(
+    sessionId: string,
+    since: number,
+    maxMessages: number | undefined,
+  ): Promise<Record<string, unknown>> {
+    const [history, summary, projections, queueItems, jobItems, catalog, goalResult] = await Promise.all([
+      this.#readHistoryPage({ kind: 'session', sessionId }, undefined, maxMessages),
+      this.#dsh.call<DshSessionList>('session/list', { _request: {} }),
+      this.#dsh
+        .call<{ kind?: string; values?: Record<string, unknown> }>('session/projections', {
+          request: { sessionId },
+        })
+        .catch((cause: unknown) => {
+          if (cause instanceof DshLoopbackError) return null
+          throw cause
+        }),
+      this.#readQueue(sessionId),
+      this.#readJobs(sessionId),
+      this.#dsh.call<DshModelCatalog>('session/modelCatalog', {}),
+      this.#dsh
+        .call('goals/get', { agentId: sessionId })
+        .then(current => ({ ok: true as const, goal: current ?? null }))
+        .catch((cause: unknown) => {
+          if (cause instanceof DshLoopbackError) return { ok: false as const }
+          throw cause
+        }),
+    ])
+    const interactions = [...this.#pending.values()].filter(item => item.sessionId === sessionId)
+    const running = summary.items?.some(item => item.sessionId === sessionId && item.running === true) === true
+    const status = interactions.length > 0 ? 'waiting' : running ? 'running' : inferSessionStatus(history.items)
+    const latestSeq = history.items.reduce(
+      (max, item) => (typeof item.seq === 'number' && item.seq > max ? item.seq : max),
+      since,
+    )
+    const subagents = this.#formatSubagentCatalog(projections ?? history.projections, summary)
+    const models = {
+      current: this.#projectedModelSelection(sessionId, history.projections?.values) ?? catalog.default,
+      routable: catalog.routableProviders ?? [],
+      groups: catalog.groups ?? [],
+      failures: catalog.failures ?? [],
+    }
+    return {
+      history,
+      events: { since: latestSeq, status },
+      interactions: { items: interactions },
+      queue: { items: queueItems },
+      jobs: { items: jobItems },
+      subagents,
+      models,
+      ...(goalResult.ok ? { goal: { goal: goalResult.goal } } : {}),
+    }
+  }
+
+  /**
    * Reads the durable model-selection projection for one session, falling back
    * to a one-shot follow snapshot when the control cache has no entry.
    * @param sessionId - Session whose selection is read.
+   * @param fallbackValues - Snapshot projection values when the control cache is cold.
    * @returns The current selection, or `undefined` when the log has none.
    */
-  #projectedModelSelection(sessionId: string): DshModelSelection | undefined {
-    const values = this.#projections.get(sessionId)
+  #projectedModelSelection(sessionId: string, fallbackValues?: Record<string, unknown>): DshModelSelection | undefined {
+    const values = this.#projections.get(sessionId) ?? fallbackValues
     const selection = values?.modelSelection
     if (selection !== null && typeof selection === 'object' && !Array.isArray(selection)) {
       const view = selection as { lastUsed?: DshModelSelection | null; next?: DshModelSelection | null }
@@ -1526,26 +1618,13 @@ export class MobileGateway {
     return undefined
   }
 
-  /**
-   * Reads one parent's direct-child catalog through `session/projections`.
-   *
-   * The catalog carries only identity; running state comes from the session
-   * list, matching the desktop header that derives activity the same way.
-   * @param parentSessionId - Session whose children are listed.
-   * @returns The mobile catalog payload with `parentAvailable` false when
-   * the parent has no projection block at all.
-   */
-  async #readSubagentCatalog(
-    parentSessionId: string,
-  ): Promise<{ entries: MobileSubagentEntry[]; parentAvailable: boolean }> {
-    const value = await this.#dsh.call<{
-      kind?: string
-      values?: Record<string, unknown>
-    }>('session/projections', { request: { sessionId: parentSessionId } })
+  #formatSubagentCatalog(
+    value: { values?: Record<string, unknown> } | null | undefined,
+    summary: DshSessionList,
+  ): { entries: MobileSubagentEntry[]; parentAvailable: boolean } {
     if (value === null || value === undefined) return { entries: [], parentAvailable: false }
     const catalog = value.values?.subagentCatalog
     if (!Array.isArray(catalog)) return { entries: [], parentAvailable: false }
-    const summary = await this.#dsh.call<DshSessionList>('session/list', { _request: {} })
     const runningById = new Map<string, boolean>()
     for (const item of summary.items ?? []) runningById.set(item.sessionId, item.running === true)
     const entries: MobileSubagentEntry[] = []
@@ -1569,6 +1648,28 @@ export class MobileGateway {
       })
     }
     return { entries, parentAvailable: true }
+  }
+
+  /**
+   * Reads one parent's direct-child catalog through `session/projections`.
+   *
+   * The catalog carries only identity; running state comes from the session
+   * list, matching the desktop header that derives activity the same way.
+   * @param parentSessionId - Session whose children are listed.
+   * @returns The mobile catalog payload with `parentAvailable` false when
+   * the parent has no projection block at all.
+   */
+  async #readSubagentCatalog(
+    parentSessionId: string,
+  ): Promise<{ entries: MobileSubagentEntry[]; parentAvailable: boolean }> {
+    const value = await this.#dsh.call<{
+      kind?: string
+      values?: Record<string, unknown>
+    }>('session/projections', { request: { sessionId: parentSessionId } })
+    if (value === null || value === undefined) return { entries: [], parentAvailable: false }
+    if (!Array.isArray(value.values?.subagentCatalog)) return { entries: [], parentAvailable: false }
+    const summary = await this.#dsh.call<DshSessionList>('session/list', { _request: {} })
+    return this.#formatSubagentCatalog(value, summary)
   }
 
   #startUpstream(): void {
@@ -2721,12 +2822,75 @@ function pairingSecretHash(value: string): Uint8Array {
   return createHash('sha256').update(value).digest()
 }
 
-function writeJson(response: ServerResponse, status: number, body: unknown): void {
-  response.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
-  response.end(JSON.stringify(body))
+const brotliCompressAsync = promisify(brotliCompress)
+const gzipAsync = promisify(gzip)
+/** Payloads below 2 KiB cost more in headers and zlib framing than compression saves. */
+const MIN_JSON_COMPRESS_BYTES = 2048
+const responseAcceptEncoding = new WeakMap<ServerResponse, string>()
+
+function negotiateJsonEncoding(acceptEncoding: string | undefined): 'br' | 'gzip' | undefined {
+  if (acceptEncoding === undefined) return undefined
+  let brQuality = 0
+  let gzipQuality = 0
+  for (const part of acceptEncoding.split(',')) {
+    const [rawName, ...params] = part.trim().split(';')
+    const name = rawName?.trim().toLowerCase()
+    if (name !== 'br' && name !== 'gzip') continue
+    let quality = 1
+    for (const param of params) {
+      const [key, value] = param.trim().split('=')
+      if (key?.trim().toLowerCase() === 'q' && value !== undefined) {
+        const parsed = Number(value.trim())
+        quality = Number.isFinite(parsed) ? parsed : 0
+      }
+    }
+    if (name === 'br') brQuality = Math.max(brQuality, quality)
+    if (name === 'gzip') gzipQuality = Math.max(gzipQuality, quality)
+  }
+  if (brQuality > 0 && brQuality >= gzipQuality) return 'br'
+  if (gzipQuality > 0) return 'gzip'
+  return undefined
 }
 
-function writeError(response: ServerResponse, error: MobileGatewayError): void {
+async function writeJson(response: ServerResponse, status: number, body: unknown): Promise<void> {
+  if (response.destroyed || response.writableEnded) return
+  const raw = Buffer.from(JSON.stringify(body), 'utf8')
+  const encoding =
+    raw.byteLength >= MIN_JSON_COMPRESS_BYTES ? negotiateJsonEncoding(responseAcceptEncoding.get(response)) : undefined
+  if (encoding !== undefined) {
+    try {
+      const compressed =
+        encoding === 'br'
+          ? await brotliCompressAsync(raw, {
+              params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 4 },
+            })
+          : await gzipAsync(raw, { level: 6 })
+      if (response.destroyed || response.writableEnded) return
+      if (compressed.byteLength < raw.byteLength) {
+        response.writeHead(status, {
+          'cache-control': 'no-store',
+          'content-encoding': encoding,
+          'content-length': String(compressed.byteLength),
+          'content-type': 'application/json; charset=utf-8',
+          vary: 'Accept-Encoding',
+        })
+        response.end(compressed)
+        return
+      }
+    } catch {
+      if (response.destroyed || response.writableEnded) return
+    }
+  }
+  response.writeHead(status, {
+    'cache-control': 'no-store',
+    'content-length': String(raw.byteLength),
+    'content-type': 'application/json; charset=utf-8',
+    vary: 'Accept-Encoding',
+  })
+  response.end(raw)
+}
+
+async function writeError(response: ServerResponse, error: MobileGatewayError): Promise<void> {
   if (response.headersSent) {
     response.destroy()
     return
@@ -2746,7 +2910,7 @@ function writeError(response: ServerResponse, error: MobileGatewayError): void {
               error.code === 'upstream-rejected'
             ? 400
             : 502
-  writeJson(response, status, { error })
+  await writeJson(response, status, { error })
 }
 
 /** Client metadata the account reads require; every field is validated on arrival. */

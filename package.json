@@ -1,6 +1,6 @@
 {
   "name": "dsh-phone-access",
-  "version": "0.1.14",
+  "version": "0.1.15",
   "description": "Reach this DeepSeek Harness desktop from the native mobile client over the public internet, with an address and a password.",
   "private": false,
   "repository": {
@@ -57,12 +57,13 @@
     "test:goals": "node scripts/test-goal-gateway.mjs",
     "test:security": "node scripts/test-security.mjs",
     "test:controls": "node scripts/test-desktop-controls-gateway.mjs",
-    "test": "npm run test:goals && npm run test:read-state && npm run test:controls && npm run test:security",
+    "test": "npm run test:goals && npm run test:read-state && npm run test:controls && npm run test:perf && npm run test:security",
     "prepack": "npm run verify",
     "typecheck": "tsc --noEmit",
     "format": "prettier --write \"src/**/*.ts\" \"client/*.js\" \"scripts/*.mjs\"",
     "format:check": "prettier --check \"src/**/*.ts\" \"client/*.js\" \"scripts/*.mjs\"",
-    "test:read-state": "node scripts/test-read-state-gateway.mjs"
+    "test:read-state": "node scripts/test-read-state-gateway.mjs",
+    "test:perf": "node scripts/test-performance-gateway.mjs"
   },
   "author": "Yu Mei <yumei@aaxis.io>",
   "license": "MIT",
