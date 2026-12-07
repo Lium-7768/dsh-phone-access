@@ -89,7 +89,8 @@ export const zh = {
   capsTunnelNoneHint: '不运行公网隧道，只保留局域网（如果开启）。',
   devicesUnit: '台',
   revokeAllConfirm: '同时让所有已配对的手机退出？',
-  revokeAllConfirmBody: '如果密码可能已经泄露，选「确定」：所有手机都要重新扫码或登录。选「取消」只换密码，已连接的手机继续可用。',
+  revokeAllConfirmBody:
+    '如果密码可能已经泄露，选「确定」：所有手机都要重新扫码或登录。选「取消」只换密码，已连接的手机继续可用。',
   capsFullAccess: '提升权限',
   capsFullAccessHint:
     '允许手机开启「完全访问」、在新目录里建会话或添加工作区。关闭时手机只能用「只读」和「工作区可写」，手机凭证泄露时影响更小。',
@@ -128,7 +129,8 @@ export const en = {
   capsCard: 'Connection',
   capsIntro: 'Choose how phones reach this computer. Changes apply immediately.',
   capsLan: 'Local network',
-  capsLanHint: 'Connect over the same Wi-Fi, no public address needed. This link is not encrypted: turn it on only on a trusted network.',
+  capsLanHint:
+    'Connect over the same Wi-Fi, no public address needed. This link is not encrypted: turn it on only on a trusted network.',
   capsTunnel: 'Public tunnel',
   capsTunnelNone: 'Off',
   capsTunnelQuick: 'Temporary address',

@@ -199,9 +199,14 @@ try {
   // A schedule cannot run outside the existing workspaces or under 完全访问.
   const schedule = { title: 'Nightly', prompt: 'Review', timing: { kind: 'every', every_seconds: 3600 } }
   await rejected('/v1/schedules/create', { request: { ...schedule, target: { kind: 'new', cwd: '/' } } })
-  await rejected('/v1/schedules/create', { request: { ...schedule, target: { kind: 'new' }, permission: 'danger-full-access' } })
+  await rejected('/v1/schedules/create', {
+    request: { ...schedule, target: { kind: 'new' }, permission: 'danger-full-access' },
+  })
   await rejected('/v1/schedules/x/edit', { expectedUpdatedAt: null, patch: { target: { kind: 'new', cwd: '/' } } })
-  assert.equal(calls.some(call => call.endpoint === 'schedule/create' || call.endpoint === 'schedule/edit'), false)
+  assert.equal(
+    calls.some(call => call.endpoint === 'schedule/create' || call.endpoint === 'schedule/edit'),
+    false,
+  )
   assert.equal((await post('/v1/schedules/create', { request: { ...schedule, target: { kind: 'new' } } })).status, 200)
 
   // A malformed escape is a rejection, not a 502.

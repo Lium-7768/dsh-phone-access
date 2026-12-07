@@ -158,6 +158,10 @@ type PendingInteraction = {
   sessionId: string
   payload: Record<string, unknown>
   receivedAt: string
+  /** Tool call id of a live `user-questions/request` waterfall delivery. */
+  waterfallCallId?: string
+  /** Tool call id of a timed-out question answered through `userQuestions/answer`. */
+  continuedCallId?: string
 }
 
 /** Wire views of the DSH Remote surface; JSON-safe values pass through unmodified. */
@@ -306,6 +310,7 @@ const MOBILE_WRITABLE_SETTINGS = new Set([
   'ui-conversation',
   'ui-chat',
   'agent-presets',
+  'agent-default-model',
   'permission',
 ])
 
@@ -346,6 +351,8 @@ export class MobileGateway {
   readonly #subscriptions = new Map<string, SessionSubscription>()
   readonly #pairings = new Map<string, PendingPairing>()
   readonly #pending = new Map<string, PendingInteraction>()
+  /** Continued question keys answered or dismissed locally while waiting for projection settlement. */
+  readonly #dismissedContinued = new Set<string>()
   // `session/queue` and `session/jobs` are authoritative live snapshots carried
   // by the DSH control stream. They are never reconstructed from durable
   // history or written back by the mobile client.
@@ -623,6 +630,7 @@ export class MobileGateway {
           workspaces: mobileWorkspaces(sessionList.items),
           archivedSessionIds: sessionList.archivedSessionIds ?? [],
           pinnedSessionIds: this.#pinnedSessionIds,
+          allowFullAccess: this.#allowFullAccess(),
         }),
       )
       return
@@ -860,6 +868,37 @@ export class MobileGateway {
       )
       return
     }
+    const executeCommand = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/commands\/execute$/)
+    if (executeCommand !== null) {
+      const sessionId = decodePathSegment(executeCommand)
+      const line = requireText(body.line, '命令内容不能为空。')
+      if (!line.startsWith('/')) throw new GatewayHttpError('bad-request', '斜杠命令必须以 / 开头。')
+      if (line.length > MAX_PROMPT_TEXT_CHARS)
+        throw new GatewayHttpError('bad-request', `命令文本不得超过 ${MAX_PROMPT_TEXT_CHARS} 个字符。`)
+      this.#guardPermissionCommand(line)
+      const submittedAttachments = readCommandAttachments(body.attachments)
+      const execution = await this.#dsh.call<
+        | {
+            commandId: string
+            result: { kind: 'success' | 'error'; text?: string; sourceEventSeq?: number }
+          }
+        | undefined
+      >('commands/execute', {
+        agentId: sessionId,
+        line,
+        submittedAttachments,
+      })
+      writeJson(
+        response,
+        200,
+        await this.#response(
+          execution === undefined
+            ? { executed: false }
+            : { executed: true, commandId: execution.commandId, result: execution.result },
+        ),
+      )
+      return
+    }
     // The `/` menu shows the desktop's user-invocable skills beside its
     // commands; both insert the same `/name ` text and the Host decides which
     // one a prompt line means.
@@ -1088,6 +1127,43 @@ export class MobileGateway {
       writeJson(response, 200, await this.#response(await this.#dsh.call('workspace/create', { request: { path } })))
       return
     }
+    if (url.pathname === '/v1/workspaces/reorder') {
+      const workspaceId = requireText(body.workspaceId, '工作区标识不能为空。')
+      const beforeWorkspaceId = optionalText(body.beforeWorkspaceId)
+      writeJson(
+        response,
+        200,
+        await this.#response(
+          await this.#dsh.call('workspace/insertBefore', {
+            request: {
+              workspaceId,
+              ...(beforeWorkspaceId === undefined ? {} : { beforeWorkspaceId }),
+            },
+          }),
+        ),
+      )
+      return
+    }
+    const reorderWorkspaceSession = url.pathname.match(/^\/v1\/workspaces\/([^/]+)\/sessions\/reorder$/)
+    if (reorderWorkspaceSession !== null) {
+      const workspaceId = decodePathSegment(reorderWorkspaceSession)
+      const sessionId = requireText(body.sessionId, '会话标识不能为空。')
+      const beforeSessionId = optionalText(body.beforeSessionId)
+      writeJson(
+        response,
+        200,
+        await this.#response(
+          await this.#dsh.call('workspace/insertSessionBefore', {
+            request: {
+              workspaceId,
+              sessionId,
+              ...(beforeSessionId === undefined ? {} : { beforeSessionId }),
+            },
+          }),
+        ),
+      )
+      return
+    }
     const history = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/history$/)
     if (history !== null) {
       const beforeSeq = optionalNonnegativeInteger(body.beforeSeq, '历史游标必须是非负整数。')
@@ -1260,6 +1336,26 @@ export class MobileGateway {
               sessionId: decodePathSegment(prompt),
               mode,
               content,
+              ...(clientTimeZone === undefined ? {} : { clientTimeZone }),
+            },
+          }),
+        ),
+      )
+      return
+    }
+    const continuation = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/continue$/)
+    if (continuation !== null) {
+      const clientTimeZone = optionalText(body.clientTimeZone)
+      writeJson(
+        response,
+        200,
+        await this.#response(
+          await this.#dsh.call('session/prompt', {
+            request: {
+              requestId: randomUUID(),
+              sessionId: decodePathSegment(continuation),
+              mode: 'queue',
+              content: [],
               ...(clientTimeZone === undefined ? {} : { clientTimeZone }),
             },
           }),
@@ -1737,7 +1833,10 @@ export class MobileGateway {
       const record = summary as DshSessionSummary
       const sessionId = typeof record.sessionId === 'string' ? record.sessionId : undefined
       if (sessionId === undefined) return
-      if (record.projections?.values !== undefined) this.#projections.set(sessionId, record.projections.values)
+      if (record.projections?.values !== undefined) {
+        this.#projections.set(sessionId, record.projections.values)
+        this.#reconcileContinuedQuestions(sessionId)
+      }
       this.#broadcast({
         contractVersion: 1,
         eventId: this.#nextStreamEventId(),
@@ -1751,6 +1850,7 @@ export class MobileGateway {
       const sessionId = typeof args[0] === 'string' ? args[0] : undefined
       if (sessionId === undefined) return
       this.#projections.delete(sessionId)
+      this.#reconcileContinuedQuestions(sessionId)
       this.#broadcast({
         contractVersion: 1,
         eventId: this.#nextStreamEventId(),
@@ -1807,7 +1907,13 @@ export class MobileGateway {
         rpcId: eventId,
         type: 'question/requested',
         sessionId,
-        payload: { type: 'question/requested', sessionId, questions: request.questions },
+        ...(typeof request.callId === 'string' ? { waterfallCallId: request.callId } : {}),
+        payload: {
+          type: 'question/requested',
+          sessionId,
+          ...(typeof request.callId === 'string' ? { callId: request.callId } : {}),
+          questions: request.questions,
+        },
         receivedAt: new Date().toISOString(),
       }
     } else {
@@ -1852,17 +1958,38 @@ export class MobileGateway {
             sessionId: interaction.sessionId,
           },
     )
+    // A timed question whose foreground wait expired immediately becomes answerable
+    // through `userQuestions/answer` when its projection has transitioned to `continued`.
+    this.#reconcileContinuedQuestions(interaction.sessionId)
   }
 
   /**
    * Translates one validated mobile interaction response into a Host Remote
-   * event result and answers the pending waterfall delivery.
+   * event result (or `userQuestions/answer` for a timed-out continued question).
    * @param interaction - The pending interaction being answered.
    * @param result - The mobile `respond` result envelope.
    * @returns The Host's acceptance receipt.
    */
   async #answerInteraction(interaction: PendingInteraction, result: unknown): Promise<unknown> {
     const response = result as { ok?: boolean; value?: Record<string, unknown>; error?: Record<string, unknown> }
+    if (interaction.continuedCallId !== undefined) {
+      this.#dismissedContinued.add(interaction.rpcId)
+      if (response.ok !== true) {
+        // Returning from a continued plan-review card to the composer withdraws the
+        // card locally so the user can send a normal revision prompt.
+        return { accepted: true }
+      }
+      const accepted = await this.#dsh.call<boolean>('userQuestions/answer', {
+        agentId: interaction.sessionId,
+        callId: interaction.continuedCallId,
+        answer: response.value?.answer,
+      })
+      if (!accepted) {
+        this.#dismissedContinued.delete(interaction.rpcId)
+        throw new GatewayHttpError('bad-request', '该提问已结束或已在其他窗口提交。')
+      }
+      return { accepted: true }
+    }
     const clientId = this.#clientId
     if (typeof clientId !== 'string')
       throw new DshLoopbackError('upstream-unavailable', 'DSH 事件流尚未就绪，请稍后重试。')
@@ -1895,9 +2022,13 @@ export class MobileGateway {
   #handleControlFrame(frame: DshControlFrame): void {
     if (frame.type === 'baseline') {
       const projections = frame.value?.projections ?? {}
+      const previousIds = new Set(this.#projections.keys())
       this.#projections.clear()
       for (const [sessionId, block] of Object.entries(projections)) {
         if (block?.values !== undefined) this.#projections.set(sessionId, block.values)
+      }
+      for (const sessionId of new Set([...previousIds, ...this.#projections.keys()])) {
+        this.#reconcileContinuedQuestions(sessionId)
       }
       return
     }
@@ -1912,7 +2043,114 @@ export class MobileGateway {
     }
     // A frame with no readable change must not replace the cached block with an
     // empty copy, which would drop every value the baseline established.
-    if (changed) this.#projections.set(frame.sessionId, next)
+    if (changed) {
+      this.#projections.set(frame.sessionId, next)
+      this.#reconcileContinuedQuestions(frame.sessionId)
+    }
+  }
+
+  /**
+   * Keeps timed-out (`continued`) `ask_user_question` rows answerable from the phone
+   * after their foreground waterfall expired, mirroring desktop `publishContinuedQuestions`.
+   */
+  #reconcileContinuedQuestions(sessionId: string): void {
+    const values = this.#projections.get(sessionId)
+    const queued = new Set<string>()
+    const inbox =
+      values?.inbox !== null && typeof values?.inbox === 'object' && !Array.isArray(values?.inbox)
+        ? (values.inbox as Record<string, unknown>)
+        : undefined
+    for (const lane of [inbox?.['next-step'], inbox?.['next-turn']]) {
+      if (!Array.isArray(lane)) continue
+      for (const message of lane) {
+        if (message === null || typeof message !== 'object' || Array.isArray(message)) continue
+        const source = (message as Record<string, unknown>).source
+        if (source === null || typeof source !== 'object' || Array.isArray(source)) continue
+        const sourceRecord = source as Record<string, unknown>
+        if (sourceRecord.kind === 'user-question-reply' && typeof sourceRecord.callId === 'string') {
+          queued.add(sourceRecord.callId)
+        }
+      }
+    }
+    const projected =
+      values?.userQuestions !== null &&
+      typeof values?.userQuestions === 'object' &&
+      !Array.isArray(values?.userQuestions)
+        ? (values.userQuestions as { active?: unknown })
+        : undefined
+    const activeRows = Array.isArray(projected?.active) ? projected.active : []
+    const openWaterfalls = new Set<string>()
+    for (const pending of this.#pending.values()) {
+      if (pending.sessionId === sessionId && pending.waterfallCallId !== undefined) {
+        openWaterfalls.add(pending.waterfallCallId)
+      }
+    }
+    const presentProjectionKeys = new Set<string>()
+    const desired = new Map<string, { callId: string; questions: unknown[] }>()
+    for (const raw of activeRows) {
+      if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) continue
+      const row = raw as Record<string, unknown>
+      const callId = typeof row.callId === 'string' ? row.callId : undefined
+      if (callId === undefined || !Array.isArray(row.questions)) continue
+      const rpcId = `continued:${sessionId}:${callId}`
+      presentProjectionKeys.add(rpcId)
+      if (row.state !== 'continued' || queued.has(callId) || openWaterfalls.has(callId)) continue
+      if (this.#dismissedContinued.has(rpcId)) continue
+      desired.set(rpcId, { callId, questions: row.questions })
+    }
+    for (const key of [...this.#dismissedContinued]) {
+      if (key.startsWith(`continued:${sessionId}:`) && !presentProjectionKeys.has(key)) {
+        this.#dismissedContinued.delete(key)
+      }
+    }
+    for (const existing of [...this.#pending.values()]) {
+      if (existing.sessionId !== sessionId || existing.continuedCallId === undefined) continue
+      if (desired.has(existing.rpcId)) continue
+      this.#pending.delete(existing.rpcId)
+      this.#broadcast({
+        contractVersion: 1,
+        eventId: this.#nextStreamEventId(),
+        type: 'question/resolved',
+        payload: { questionRpcId: existing.rpcId },
+        rpcId: existing.rpcId,
+        sessionId,
+      })
+    }
+    for (const [rpcId, row] of desired) {
+      if (this.#pending.has(rpcId)) continue
+      const pending: PendingInteraction = {
+        rpcId,
+        type: 'question/requested',
+        sessionId,
+        continuedCallId: row.callId,
+        payload: {
+          type: 'question/requested',
+          sessionId,
+          callId: row.callId,
+          continued: true,
+          questions: row.questions,
+        },
+        receivedAt: new Date().toISOString(),
+      }
+      this.#pending.set(rpcId, pending)
+      this.#broadcast({
+        contractVersion: 1,
+        eventId: this.#nextStreamEventId(),
+        type: 'question/requested',
+        payload: pending.payload,
+        rpcId,
+        sessionId,
+      })
+    }
+  }
+
+  #broadcastWorkspacesChanged(): void {
+    this.#broadcast({
+      contractVersion: 1,
+      eventId: this.#nextStreamEventId(),
+      type: 'host/workspace-changed',
+      payload: {},
+    })
   }
 
   #handleWorkspaceFrame(frame: DshWorkspaceFrame): void {
@@ -1928,14 +2166,21 @@ export class MobileGateway {
       }
       const pinned = value?.pinnedSessionIds
       this.#pinnedSessionIds = Array.isArray(pinned) ? pinned : []
+      if (frame.type === 'replace') this.#broadcastWorkspacesChanged()
       return
     }
     if (frame.type === 'upsert') {
       const workspace = frame.workspace
       const workspaceId = workspace?.workspaceId
       if (workspace === undefined || workspaceId === undefined) return
-      const others = (this.#workspaces.items ?? []).filter(item => item.workspaceId !== workspaceId)
-      this.#workspaces = { ...this.#workspaces, items: [...others, workspace] }
+      const current = this.#workspaces.items ?? []
+      const index = current.findIndex(item => item.workspaceId === workspaceId)
+      const items =
+        index === -1
+          ? [...current, workspace]
+          : current.map((item, position) => (position === index ? workspace : item))
+      this.#workspaces = { ...this.#workspaces, items }
+      this.#broadcastWorkspacesChanged()
       return
     }
     if (frame.type === 'remove') {
@@ -1945,6 +2190,7 @@ export class MobileGateway {
         ...this.#workspaces,
         items: (this.#workspaces.items ?? []).filter(item => item.workspaceId !== removed),
       }
+      this.#broadcastWorkspacesChanged()
       return
     }
     if (frame.type === 'archived') {
@@ -1952,10 +2198,12 @@ export class MobileGateway {
         ...this.#workspaces,
         archivedSessionIds: (frame.archivedSessionIds ?? []).filter(id => typeof id === 'string'),
       }
+      this.#broadcastWorkspacesChanged()
       return
     }
     if (frame.type === 'pinned') {
       this.#pinnedSessionIds = (frame.pinnedSessionIds ?? []).filter(id => typeof id === 'string')
+      this.#broadcastWorkspacesChanged()
       return
     }
     if (frame.type === 'order') {
@@ -1966,6 +2214,7 @@ export class MobileGateway {
           (rank.get(a.workspaceId) ?? Number.MAX_SAFE_INTEGER) - (rank.get(b.workspaceId) ?? Number.MAX_SAFE_INTEGER),
       )
       this.#workspaces = { ...this.#workspaces, items }
+      this.#broadcastWorkspacesChanged()
     }
   }
 
@@ -2132,7 +2381,10 @@ export class MobileGateway {
         const follow = frame as DshFollowSnapshot | DshFollowEvent
         if (follow.type === 'snapshot') {
           const projections = (follow as DshFollowSnapshot).projections
-          if (projections?.values !== undefined) this.#projections.set(sessionId, projections.values)
+          if (projections?.values !== undefined) {
+            this.#projections.set(sessionId, projections.values)
+            this.#reconcileContinuedQuestions(sessionId)
+          }
           continue
         }
         if (follow.type !== 'event' || follow.event === null || typeof follow.event !== 'object') continue
@@ -2529,8 +2781,32 @@ function requireArray(value: unknown, message: string): unknown[] {
   return value
 }
 
-type GatewayPromptContent =
-  { type: 'text'; text: string } | { type: 'image'; mediaType: string; data: string; name?: string }
+type GatewayImageContent = { type: 'image'; mediaType: string; data: string; name?: string }
+type GatewayPromptContent = { type: 'text'; text: string } | GatewayImageContent
+
+function readImageContent(item: Record<string, unknown>): GatewayImageContent {
+  const mediaType = requireText(item.mediaType, '图片类型不能为空。')
+  const data = requireText(item.data, '图片数据不能为空。')
+  if (!IMAGE_MEDIA_TYPES.has(mediaType))
+    throw new GatewayHttpError('bad-request', '图片格式必须为 GIF、JPEG、PNG 或 WebP。')
+  if (data.length > MAX_IMAGE_BASE64_CHARS || !/^[A-Za-z0-9+/]+={0,2}$/.test(data))
+    throw new GatewayHttpError('bad-request', '图片数据无效或过大。')
+  const name = item.name === undefined ? undefined : requireText(item.name, '图片文件名不能为空。')
+  if (name !== undefined && name.length > 255) throw new GatewayHttpError('bad-request', '图片文件名过长。')
+  return { type: 'image', mediaType, data, ...(name === undefined ? {} : { name }) }
+}
+
+function readCommandAttachments(value: unknown): GatewayImageContent[] {
+  if (value === undefined) return []
+  const parts = requireArray(value, '命令附件必须是数组。')
+  if (parts.length > MAX_PROMPT_IMAGES)
+    throw new GatewayHttpError('bad-request', `一条命令最多包含 ${MAX_PROMPT_IMAGES} 张图片。`)
+  return parts.map((part, index) => {
+    const item = requireObject(part, `第 ${index + 1} 项命令附件无效。`)
+    if (item.type !== 'image') throw new GatewayHttpError('bad-request', '命令附件仅支持图片。')
+    return readImageContent(item)
+  })
+}
 
 function readPromptContent(body: Record<string, unknown>): GatewayPromptContent[] {
   // Keep the old text body shape for an already-paired app that has not yet
@@ -2854,7 +3130,7 @@ function mobileWorkspaces(
   }))
 }
 
-/** Applies projection hints (durable title, blank state) onto one list row. */
+/** Applies projection hints (durable title, blank state, continuation cursor) onto one list row. */
 function withVisibleSessionMetadata(
   item: DshSessionSummary,
   cached: Record<string, unknown> | undefined,
@@ -2866,9 +3142,14 @@ function withVisibleSessionMetadata(
     metadata !== null && typeof metadata === 'object' && !Array.isArray(metadata)
       ? (metadata as Record<string, unknown>).blank
       : item.blank
+  const continuationSeq =
+    typeof values.conversationContinuation === 'number' && Number.isInteger(values.conversationContinuation)
+      ? values.conversationContinuation
+      : null
   return {
     ...item,
     ...(projectedTitle === undefined ? {} : { title: projectedTitle }),
     ...(typeof blank === 'boolean' ? { blank } : {}),
+    continuationSeq,
   }
 }

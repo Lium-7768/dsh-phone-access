@@ -58,8 +58,7 @@ export function readSettings(path: string, fallback: BridgeSettings): BridgeSett
       tunnelName:
         typeof parsed.tunnelName === 'string' && parsed.tunnelName !== '' ? parsed.tunnelName : fallback.tunnelName,
       hostname: typeof parsed.hostname === 'string' ? parsed.hostname : fallback.hostname,
-      allowFullAccess:
-        typeof parsed.allowFullAccess === 'boolean' ? parsed.allowFullAccess : fallback.allowFullAccess,
+      allowFullAccess: typeof parsed.allowFullAccess === 'boolean' ? parsed.allowFullAccess : fallback.allowFullAccess,
     }
   } catch {
     return fallback
