@@ -257,6 +257,7 @@ type SessionSubscription = {
   activationToken: string
   deviceId: string
   sessionId: string
+  address: SessionAddress
   cutoverEventId: number
   snapshotSeq: number
   state: 'hydrating' | 'live'
@@ -314,7 +315,25 @@ const MOBILE_WRITABLE_SETTINGS = new Set([
   'agent-presets',
   'agent-default-model',
   'permission',
+  'agent-loop',
+  'bash-sandbox',
+  'pwsh-sandbox',
+  'subagent',
+  'subagent-model-selection-settings',
+  'web',
+  'web-deepseek-api',
+  'web-search-deepseek',
+  'session-log-deepseek',
 ])
+
+/** Cap per-request binary file reads over the mobile JSON envelope to 8 MiB. */
+const MAX_MOBILE_FILE_DOWNLOAD_BYTES = 8 * 1024 * 1024
+/** Default lines per mobile file preview page. */
+const DEFAULT_MOBILE_FILE_PREVIEW_LINES = 400
+/** Maximum lines per mobile file preview page. */
+const MAX_MOBILE_FILE_PREVIEW_LINES = 2_000
+/** Maximum retained job output bytes returned in a single mobile job log snapshot. */
+const MAX_MOBILE_JOB_OUTPUT_BYTES = 256 * 1024
 
 /** Provides a narrow HTTP API for paired native clients over one local DSH runtime. */
 export class MobileGateway {
@@ -345,7 +364,7 @@ export class MobileGateway {
   readonly #readState = new Map<string, { completionFailed?: boolean; completionUnread: boolean }>()
   /** The turn each Session last completed, which an acknowledgement is measured against. */
   readonly #readCompletedTurn = new Map<string, number>()
-  readonly #follows = new Map<string, { controller: AbortController }>()
+  readonly #follows = new Map<string, { controller: AbortController; address: SessionAddress }>()
   #clientId: string | undefined
   #nextEventId = 0
   #eventHeartbeat: ReturnType<typeof setInterval> | undefined
@@ -568,7 +587,26 @@ export class MobileGateway {
     const subscription = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/subscriptions$/)
     if (subscription !== null) {
       const sessionId = decodePathSegment(subscription)
-      const created = await this.#createSessionSubscription(device.deviceId, sessionId, body)
+      const created = await this.#createSessionSubscription(
+        device.deviceId,
+        sessionId,
+        { kind: 'session', sessionId },
+        body,
+      )
+      await writeJson(response, 200, await this.#response(created))
+      return
+    }
+    const subagentSubscription = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/subagents\/([^/]+)\/subscriptions$/)
+    if (subagentSubscription !== null) {
+      const parentSessionId = decodePathSegment(subagentSubscription)
+      const childSessionId = decodePathSegmentAt(subagentSubscription, 2, '子 Agent 路径无效。')
+      const mode = requireSubagentMode(body.mode)
+      const created = await this.#createSessionSubscription(
+        device.deviceId,
+        childSessionId,
+        { kind: 'subagent', parentSessionId, childSessionId, mode },
+        body,
+      )
       await writeJson(response, 200, await this.#response(created))
       return
     }
@@ -674,6 +712,23 @@ export class MobileGateway {
     }
     if (url.pathname === '/v1/settings/describe') {
       await writeJson(response, 200, await this.#response(await this.#dsh.call('settings/describe', {})))
+      return
+    }
+    if (url.pathname === '/v1/settings/web-providers') {
+      const providers = await this.#dsh
+        .call<{ search?: unknown[]; fetch?: unknown[] }>('web/listProviders', {})
+        .catch((cause: unknown) => {
+          if (cause instanceof DshLoopbackError) return { search: [], fetch: [] }
+          throw cause
+        })
+      await writeJson(
+        response,
+        200,
+        await this.#response({
+          search: Array.isArray(providers.search) ? providers.search : [],
+          fetch: Array.isArray(providers.fetch) ? providers.fetch : [],
+        }),
+      )
       return
     }
     if (url.pathname === '/v1/settings/update') {
@@ -788,6 +843,15 @@ export class MobileGateway {
         200,
         await this.#response(await this.#dsh.call('job/kill', { request: { sessionId, jobId } })),
       )
+      return
+    }
+    const jobOutput = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/jobs\/([^/]+)\/output$/)
+    if (jobOutput !== null) {
+      const sessionId = decodePathSegment(jobOutput)
+      const jobId = decodePathSegmentAt(jobOutput, 2, '后台任务路径无效。')
+      const from = optionalNonnegativeInteger(body.from, '输出起始偏移必须是非负整数。')
+      const payload = await this.#readJobOutput(sessionId, jobId, from)
+      await writeJson(response, 200, await this.#response(payload))
       return
     }
     const subagentHistory = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/subagents\/([^/]+)\/history$/)
@@ -1289,6 +1353,74 @@ export class MobileGateway {
       )
       return
     }
+    const fileRead = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/files\/read$/)
+    if (fileRead !== null) {
+      const sessionId = decodePathSegment(fileRead)
+      const path = requireText(body.path, '文件路径不能为空。')
+      if (path.includes('\0')) throw new GatewayHttpError('bad-request', '文件路径无效。')
+      await this.#guardSessionFileRead(sessionId, path)
+      const offset = optionalPositiveInteger(body.offset, '起始行号必须是正整数。') ?? 1
+      const requestedLimit =
+        optionalPositiveInteger(body.limit, '读取行数必须是正整数。') ?? DEFAULT_MOBILE_FILE_PREVIEW_LINES
+      const limit = Math.min(requestedLimit, MAX_MOBILE_FILE_PREVIEW_LINES)
+      const page = await this.#dsh.call<Record<string, unknown>>('workspaceFiles/read', {
+        workspaceFileScopeId: sessionId,
+        path,
+        range: { offset, limit },
+      })
+      await writeJson(response, 200, await this.#response(page))
+      return
+    }
+    const fileBytes = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/files\/bytes$/)
+    if (fileBytes !== null) {
+      const sessionId = decodePathSegment(fileBytes)
+      const path = requireText(body.path, '文件路径不能为空。')
+      if (path.includes('\0')) throw new GatewayHttpError('bad-request', '文件路径无效。')
+      await this.#guardSessionFileRead(sessionId, path)
+      const offset = optionalNonnegativeInteger(body.offset, '字节偏移必须是非负整数。') ?? 0
+      const requestedLength =
+        optionalPositiveInteger(body.maxBytes, '读取字节上限必须是正整数。') ?? MAX_MOBILE_FILE_DOWNLOAD_BYTES
+      const length = Math.min(requestedLength, MAX_MOBILE_FILE_DOWNLOAD_BYTES)
+      const raw = await this.#dsh.call<{
+        absolutePath?: string
+        version?: string
+        size?: number
+        offset?: number
+        data?: Uint8Array | Buffer | string
+        eof?: boolean
+      }>('workspaceFiles/readBytes', {
+        workspaceFileScopeId: sessionId,
+        path,
+        options: { range: { offset, length } },
+      })
+      const encoded =
+        typeof raw.data === 'string'
+          ? raw.data
+          : raw.data instanceof Uint8Array
+            ? Buffer.from(raw.data).toString('base64')
+            : ''
+      const byteLength =
+        typeof raw.data === 'string'
+          ? Buffer.byteLength(raw.data, 'base64')
+          : raw.data instanceof Uint8Array
+            ? raw.data.byteLength
+            : 0
+      await writeJson(
+        response,
+        200,
+        await this.#response({
+          absolutePath: raw.absolutePath ?? path,
+          ...(raw.version === undefined ? {} : { version: raw.version }),
+          ...(raw.size === undefined ? {} : { size: raw.size }),
+          offset: raw.offset ?? offset,
+          byteLength,
+          mediaType: guessFileMediaType(raw.absolutePath ?? path),
+          data: encoded,
+          eof: raw.eof !== false,
+        }),
+      )
+      return
+    }
     const updateQueue = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/queue\/([^/]+)$/)
     if (updateQueue !== null) {
       const sessionId = decodeSegment(updateQueue[1] ?? '', '队列路径无效。')
@@ -1582,6 +1714,23 @@ export class MobileGateway {
       (max, item) => (typeof item.seq === 'number' && item.seq > max ? item.seq : max),
       since,
     )
+    const oldestWindowSeq = history.items.reduce<number | undefined>((min, item) => {
+      if (typeof item.seq !== 'number') return min
+      return min === undefined || item.seq < min ? item.seq : min
+    }, undefined)
+    // When the caller already holds up to `since` and the opening window overlaps
+    // `since`, send only newer items (`delta: true`) so foreground resume stays tiny.
+    // If the opening window starts strictly after `since + 1` (a large gap), send the
+    // full opening window (`delta: false`) so the caller replaces cleanly without holes.
+    const canDelta =
+      since > 0 && (history.items.length === 0 || (oldestWindowSeq !== undefined && oldestWindowSeq <= since + 1))
+    const returnedHistory = canDelta
+      ? {
+          ...history,
+          delta: true as const,
+          items: history.items.filter(item => typeof item.seq !== 'number' || item.seq > since),
+        }
+      : history
     const subagents = this.#formatSubagentCatalog(projections ?? history.projections, summary)
     const models = {
       current: this.#projectedModelSelection(sessionId, history.projections?.values) ?? catalog.default,
@@ -1590,7 +1739,7 @@ export class MobileGateway {
       failures: catalog.failures ?? [],
     }
     return {
-      history,
+      history: returnedHistory,
       events: { since: latestSeq, status },
       interactions: { items: interactions },
       queue: { items: queueItems },
@@ -2330,6 +2479,7 @@ export class MobileGateway {
   async #createSessionSubscription(
     deviceId: string,
     sessionId: string,
+    address: SessionAddress,
     body: Record<string, unknown>,
   ): Promise<Record<string, unknown>> {
     const lastSeenSeq = optionalNonnegativeInteger(body.lastSeenSeq, '上次事件水位线必须是非负整数。') ?? 0
@@ -2342,9 +2492,10 @@ export class MobileGateway {
     }
     const subscription: SessionSubscription = {
       subscriptionId: randomBytes(18).toString('base64url'),
-      activationToken: randomBytes(32).toString('base64url'),
+      activationToken: randomBytes(18).toString('base64url'),
       deviceId,
       sessionId,
+      address,
       cutoverEventId: this.#nextEventId,
       snapshotSeq: lastSeenSeq,
       state: 'hydrating',
@@ -2353,11 +2504,11 @@ export class MobileGateway {
     }
     client.subscriptions.set(sessionId, subscription)
     this.#subscriptions.set(subscription.subscriptionId, subscription)
-    this.#ensureFollow(sessionId)
+    this.#ensureFollow(sessionId, address)
     let items: MobileHistoryItem[] = []
     if (lastSeenSeq > 0) {
       try {
-        const page = await this.#readHistoryPage({ kind: 'session', sessionId }, undefined, undefined)
+        const page = await this.#readHistoryPage(address, undefined, undefined)
         items = page.items.filter(item => typeof item.seq === 'number' && item.seq > lastSeenSeq)
         for (const item of items) {
           if (item.seq !== undefined && item.seq > subscription.snapshotSeq) subscription.snapshotSeq = item.seq
@@ -2385,13 +2536,15 @@ export class MobileGateway {
   }
 
   /** Opens the per-session DSH follow stream that feeds subscribed devices. */
-  #ensureFollow(sessionId: string): void {
+  #ensureFollow(sessionId: string, address: SessionAddress = { kind: 'session', sessionId }): void {
     if (this.#follows.has(sessionId)) return
     const controller = new AbortController()
-    this.#follows.set(sessionId, { controller })
-    void this.#captureFollow(sessionId, controller)
-    void this.#captureState(sessionId, controller)
-    void this.#captureJobList(sessionId, controller)
+    this.#follows.set(sessionId, { controller, address })
+    void this.#captureFollow(sessionId, address, controller)
+    if (address.kind === 'session') {
+      void this.#captureState(sessionId, controller)
+      void this.#captureJobList(sessionId, controller)
+    }
   }
 
   /**
@@ -2472,19 +2625,43 @@ export class MobileGateway {
     }
   }
 
-  async #captureFollow(sessionId: string, controller: AbortController): Promise<void> {
+  async #captureFollow(sessionId: string, address: SessionAddress, controller: AbortController): Promise<void> {
     try {
       for await (const frame of this.#dsh.open(
         'session/follow',
-        { request: { address: { kind: 'session', sessionId } } },
+        { request: { address, assistantStream: true } },
         controller.signal,
       )) {
-        const follow = frame as DshFollowSnapshot | DshFollowEvent
+        const follow = frame as
+          DshFollowSnapshot | DshFollowEvent | { type: 'assistant-stream'; frame?: Record<string, unknown> }
         if (follow.type === 'snapshot') {
-          const projections = (follow as DshFollowSnapshot).projections
+          const snapshot = follow as DshFollowSnapshot & { assistantStream?: Record<string, unknown> }
+          const projections = snapshot.projections
           if (projections?.values !== undefined) {
             this.#projections.set(sessionId, projections.values)
             this.#reconcileContinuedQuestions(sessionId)
+          }
+          if (snapshot.assistantStream !== undefined && typeof snapshot.assistantStream === 'object') {
+            this.#broadcast({
+              contractVersion: 1,
+              eventId: this.#nextStreamEventId(),
+              type: 'session/assistant-stream',
+              payload: { baseline: snapshot.assistantStream },
+              sessionId,
+              snapshot: true,
+            })
+          }
+          continue
+        }
+        if (follow.type === 'assistant-stream') {
+          if (follow.frame !== undefined && typeof follow.frame === 'object' && follow.frame !== null) {
+            this.#broadcast({
+              contractVersion: 1,
+              eventId: this.#nextStreamEventId(),
+              type: 'session/assistant-stream',
+              payload: { frame: follow.frame },
+              sessionId,
+            })
           }
           continue
         }
@@ -2506,14 +2683,15 @@ export class MobileGateway {
       const follow = this.#follows.get(sessionId)
       if (follow !== undefined && follow.controller === controller) {
         this.#follows.delete(sessionId)
-        const stillSubscribed = [...this.#subscriptions.values()].some(item => item.sessionId === sessionId)
+        const activeSub = [...this.#subscriptions.values()].find(item => item.sessionId === sessionId)
         // The queue and job streams share this controller, so abort it before a
         // retry: otherwise each retry stacks a second state/job pair on the ones
         // still attached to the ended follow stream.
         controller.abort()
-        if (stillSubscribed && this.#status !== undefined) {
+        if (activeSub !== undefined && this.#status !== undefined) {
+          const nextAddress = activeSub.address
           const retry = setTimeout(() => {
-            this.#ensureFollow(sessionId)
+            this.#ensureFollow(sessionId, nextAddress)
           }, 1_000)
           retry.unref()
         }
@@ -2770,6 +2948,135 @@ export class MobileGateway {
    * @param path - Directory the phone named.
    * @returns `true` when the desktop already opened it as a workspace.
    */
+  /**
+   * Reads the currently retained output snapshot of one background job without waiting
+   * for future live appends.
+   */
+  async #readJobOutput(sessionId: string, jobId: string, from: number | undefined): Promise<Record<string, unknown>> {
+    const controller = new AbortController()
+    let job: Record<string, unknown> | undefined
+    let openedFrom = from ?? 0
+    let nextCursor = openedFrom
+    let lossy = false
+    let settled = false
+    const chunks: Array<{ stream?: string; text: string; at?: number }> = []
+    let accumulatedBytes = 0
+    const timer = setTimeout(() => controller.abort(), 350)
+    timer.unref()
+    try {
+      for await (const raw of this.#dsh.open(
+        'job/follow',
+        { request: { sessionId, jobId, ...(from === undefined ? {} : { from }) } },
+        controller.signal,
+      )) {
+        const frame = raw as {
+          type?: string
+          job?: Record<string, unknown>
+          from?: number
+          next?: number
+          lossy?: boolean
+          chunks?: ReadonlyArray<{ stream?: string; text?: string; at?: number }>
+        }
+        if (frame.type === 'opened') {
+          job = frame.job
+          if (typeof frame.from === 'number') {
+            openedFrom = frame.from
+            nextCursor = frame.from
+          }
+          const outputMeta = (frame.job?.output ?? undefined) as { total?: number } | undefined
+          if (typeof outputMeta?.total === 'number' && nextCursor >= outputMeta.total) {
+            break
+          }
+          continue
+        }
+        if (frame.type === 'output') {
+          if (frame.lossy === true) lossy = true
+          for (const chunk of frame.chunks ?? []) {
+            if (typeof chunk.text !== 'string') continue
+            chunks.push({
+              ...(typeof chunk.stream === 'string' ? { stream: chunk.stream } : {}),
+              text: chunk.text,
+              ...(typeof chunk.at === 'number' ? { at: chunk.at } : {}),
+            })
+            accumulatedBytes += Buffer.byteLength(chunk.text, 'utf8')
+          }
+          if (typeof frame.next === 'number') nextCursor = frame.next
+          const outputMeta = (job?.output ?? undefined) as { total?: number } | undefined
+          if (
+            accumulatedBytes >= MAX_MOBILE_JOB_OUTPUT_BYTES ||
+            (typeof outputMeta?.total === 'number' && nextCursor >= outputMeta.total)
+          ) {
+            break
+          }
+          continue
+        }
+        if (frame.type === 'status') {
+          if (frame.job !== undefined) job = frame.job
+          settled = true
+          break
+        }
+      }
+    } catch (error) {
+      if (!controller.signal.aborted) throw error
+    } finally {
+      clearTimeout(timer)
+      controller.abort()
+    }
+    if (chunks.length > 0 && accumulatedBytes > MAX_MOBILE_JOB_OUTPUT_BYTES) {
+      while (chunks.length > 1 && accumulatedBytes > MAX_MOBILE_JOB_OUTPUT_BYTES) {
+        const dropped = chunks.shift()
+        if (dropped !== undefined) accumulatedBytes -= Buffer.byteLength(dropped.text, 'utf8')
+        lossy = true
+      }
+    }
+    return {
+      jobId,
+      ...(job === undefined ? {} : { job }),
+      from: openedFrom,
+      next: nextCursor,
+      lossy,
+      settled,
+      chunks,
+    }
+  }
+
+  /**
+   * Confines mobile file previews and downloads when full access is off: relative paths
+   * without `..` traversal stay inside the Session workspace, and absolute paths are
+   * permitted only inside a registered desktop workspace or DSH spill output directory.
+   */
+  async #guardSessionFileRead(sessionId: string, rawPath: string): Promise<void> {
+    if (this.#allowFullAccess()) return
+    const trimmed = rawPath.trim()
+    if (trimmed === '') throw new GatewayHttpError('bad-request', '文件路径不能为空。')
+    const segments = trimmed.split(/[\\/]+/)
+    if (segments.includes('..')) {
+      throw new GatewayHttpError('bad-request', DIRECTORY_DENIED)
+    }
+    const isAbsolute = trimmed.startsWith('/') || /^[A-Za-z]:[\\/]/.test(trimmed)
+    if (!isAbsolute) return
+    if (isSpillFilePath(trimmed)) return
+    if (this.#isWithinWorkspacePath(trimmed)) return
+    const summary = await this.#dsh
+      .call<DshSessionList>('session/list', { _request: {} })
+      .catch(() => ({ items: [] as DshSessionSummary[] }))
+    const session = (summary.items ?? []).find(item => item.sessionId === sessionId)
+    const sessionDir =
+      typeof (session as Record<string, unknown> | undefined)?.cwd === 'string'
+        ? ((session as Record<string, unknown>).cwd as string)
+        : typeof (session as Record<string, unknown> | undefined)?.directory === 'string'
+          ? ((session as Record<string, unknown>).directory as string)
+          : undefined
+    if (sessionDir !== undefined && isSubpathOrEqual(sessionDir, trimmed)) return
+    throw new GatewayHttpError('bad-request', DIRECTORY_DENIED)
+  }
+
+  #isWithinWorkspacePath(candidate: string): boolean {
+    return (this.#workspaces.items ?? []).some(
+      workspace => workspace.path !== undefined && isSubpathOrEqual(workspace.path, candidate),
+    )
+  }
+
   #isWorkspacePath(path: string): boolean {
     const normalized = trimTrailingSeparators(path)
     return (this.#workspaces.items ?? []).some(
@@ -3315,5 +3622,60 @@ function withVisibleSessionMetadata(
     ...(projectedTitle === undefined ? {} : { title: projectedTitle }),
     ...(typeof blank === 'boolean' ? { blank } : {}),
     continuationSeq,
+  }
+}
+
+function isSubpathOrEqual(rootPath: string, candidatePath: string): boolean {
+  const root = trimTrailingSeparators(rootPath)
+  const candidate = trimTrailingSeparators(candidatePath)
+  if (candidate === root) return true
+  return candidate.startsWith(`${root}/`) || candidate.startsWith(`${root}\\`)
+}
+
+function isSpillFilePath(candidatePath: string): boolean {
+  const normalized = candidatePath.replace(/\\/g, '/')
+  if (normalized.includes('/..')) return false
+  return /(?:^|\/)dsh-spill-[A-Za-z0-9_-]+\/session-[A-Za-z0-9_-]+\/[A-Za-z0-9._-]+$/.test(normalized)
+}
+
+function guessFileMediaType(filePath: string): string {
+  const ext = filePath.split('.').pop()?.toLowerCase() ?? ''
+  switch (ext) {
+    case 'png':
+      return 'image/png'
+    case 'jpg':
+    case 'jpeg':
+      return 'image/jpeg'
+    case 'gif':
+      return 'image/gif'
+    case 'webp':
+      return 'image/webp'
+    case 'svg':
+      return 'image/svg+xml'
+    case 'pdf':
+      return 'application/pdf'
+    case 'json':
+      return 'application/json'
+    case 'md':
+    case 'markdown':
+      return 'text/markdown'
+    case 'html':
+    case 'htm':
+      return 'text/html'
+    case 'csv':
+      return 'text/csv'
+    case 'txt':
+    case 'log':
+      return 'text/plain'
+    case 'zip':
+      return 'application/zip'
+    case 'docx':
+      return 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+    case 'xlsx':
+      return 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+    case 'pptx':
+      return 'application/vnd.openxmlformats-officedocument.presentationml.presentation'
+    default:
+      return 'application/octet-stream'
   }
 }

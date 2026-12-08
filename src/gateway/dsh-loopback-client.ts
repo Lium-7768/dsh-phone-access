@@ -104,7 +104,7 @@ export class DshLoopbackClient {
         if ((await this.#refreshCookie()) !== undefined) response = await send()
       }
       if (!response.ok) throw new DshLoopbackError('upstream-unavailable', `DSH returned HTTP ${response.status}.`)
-      message = (await response.json()) as RpcResponse<T>
+      message = await parseRpcResponse<T>(response)
     } catch (error) {
       if (error instanceof DshLoopbackError) throw error
       if (signal.aborted) throw new DshLoopbackError('upstream-unavailable', `DSH did not answer ${endpoint} in time.`)
@@ -295,4 +295,53 @@ export class DshLoopbackError extends Error {
     this.upstreamCode = upstreamCode
     this.details = details
   }
+}
+
+interface RpcAttachmentDescriptor {
+  path: readonly (string | number)[]
+  codec: 'bytes'
+  part: string
+}
+
+async function parseRpcResponse<T>(response: Response): Promise<RpcResponse<T>> {
+  const contentType = response.headers.get('content-type')?.toLowerCase() ?? ''
+  if (!contentType.includes('multipart/form-data')) {
+    return (await response.json()) as RpcResponse<T>
+  }
+  const formData = await response.formData()
+  const metadataRaw = formData.get('metadata')
+  if (typeof metadataRaw !== 'string') {
+    throw new Error('DSH returned a multipart RPC response without metadata.')
+  }
+  const parsed = JSON.parse(metadataRaw) as RpcResponse<T> & { attachments?: readonly RpcAttachmentDescriptor[] }
+  if (parsed.result.ok && Array.isArray(parsed.attachments) && parsed.attachments.length > 0) {
+    let root: unknown = parsed.result.value
+    for (const descriptor of parsed.attachments) {
+      const entry = formData.get(descriptor.part)
+      if (!(entry instanceof Blob)) continue
+      const bytes = new Uint8Array(await entry.arrayBuffer())
+      root = assignAttachmentAtPath(root, descriptor.path, bytes)
+    }
+    parsed.result = { ok: true, value: root as T }
+  }
+  return parsed
+}
+
+function assignAttachmentAtPath(target: unknown, path: readonly (string | number)[], bytes: Uint8Array): unknown {
+  if (path.length === 0) return bytes
+  const [head, ...rest] = path
+  if (head === undefined) return bytes
+  if (Array.isArray(target) && typeof head === 'number') {
+    const clone = [...target]
+    clone[head] = assignAttachmentAtPath(clone[head], rest, bytes)
+    return clone
+  }
+  if (target !== null && typeof target === 'object') {
+    const record = target as Record<string, unknown>
+    return {
+      ...record,
+      [String(head)]: assignAttachmentAtPath(record[String(head)], rest, bytes),
+    }
+  }
+  return target
 }
