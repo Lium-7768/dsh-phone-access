@@ -340,3 +340,22 @@ export function requireSubagentMode(value: unknown): 'one-shot' | 'continuable' 
   if (value === 'one-shot' || value === 'continuable') return value
   throw new GatewayHttpError('bad-request', '子 Agent 模式无效。')
 }
+
+/**
+ * Stream raw binary attachment bytes with immutable cache headers so native image loaders
+ * (SDWebImage / Glide) decode off the JS heap and cache deterministically.
+ *
+ * @param response - Outgoing HTTP response.
+ * @param mediaType - Validated image MIME type.
+ * @param bytes - Decoded binary buffer.
+ */
+export function writeBinaryAttachment(response: ServerResponse, mediaType: string, bytes: Buffer): void {
+  const mime = IMAGE_MEDIA_TYPES.has(mediaType) ? mediaType : 'application/octet-stream'
+  response.writeHead(200, {
+    'cache-control': 'private, max-age=31536000, immutable',
+    'content-length': String(bytes.byteLength),
+    'content-type': mime,
+    'x-content-type-options': 'nosniff',
+  })
+  response.end(bytes)
+}

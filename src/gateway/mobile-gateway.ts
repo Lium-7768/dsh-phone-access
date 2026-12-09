@@ -17,6 +17,7 @@ import {
   recordAcceptEncoding,
   requireSubagentMode,
   requireText,
+  writeBinaryAttachment,
   writeError,
   writeJson,
 } from './http-codec.ts'
@@ -427,6 +428,24 @@ export class MobileGateway {
       this.#ensureUpstream()
       this.#streamHub.openStream(response, device.deviceId)
       return
+    }
+    if (request.method === 'GET') {
+      const rawAttachment = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/attachments\/([^/]+)\/raw$/)
+      if (rawAttachment !== null) {
+        this.#ensureUpstream()
+        const sessionId = decodePathSegment(rawAttachment)
+        const attachmentId = decodePathSegmentAt(rawAttachment, 2, '附件路径无效。')
+        if (sessionId === '' || attachmentId === '') throw new GatewayHttpError('bad-request', '附件路径无效。')
+        const payload = await this.#dsh.call<{
+          attachment?: { mediaType?: string }
+          data?: string
+        }>('session/attachment', { request: { sessionId, attachmentId } })
+        const data = typeof payload?.data === 'string' ? payload.data : ''
+        const mediaType =
+          typeof payload?.attachment?.mediaType === 'string' ? payload.attachment.mediaType : 'application/octet-stream'
+        writeBinaryAttachment(response, mediaType, Buffer.from(data, 'base64'))
+        return
+      }
     }
     if (request.method !== 'POST' || request.headers['content-type'] !== 'application/json') {
       await writeError(response, { code: 'bad-request', message: '移动端 API 请求必须使用 JSON POST。' })

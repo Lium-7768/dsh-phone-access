@@ -55,6 +55,12 @@ const gateway = new MobileGateway({
       }
       if (endpoint === 'session/projections') return { kind: 'ok', values: {} }
       if (endpoint === 'session/state') return { queue: [] }
+      if (endpoint === 'session/attachment') {
+        return {
+          attachment: { attachmentId: 'att-raw-1', mediaType: 'image/png', bytes: 8, width: 1, height: 1 },
+          data: Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).toString('base64'),
+        }
+      }
       if (endpoint === 'session/modelCatalog') {
         return {
           default: { provider: 'deepseek', model: 'deepseek-chat' },
@@ -307,6 +313,20 @@ try {
   assert.ok(sseEvents.some(e => e.type === 'session/event' && e.sessionId === 'child-1' && e.seq === 2))
   sseReq.destroy()
   console.log('  ok  subagent SSE subscription streams live assistant-stream chunks and durable events')
+
+  // 6. Raw binary attachment GET route for native expo-image (SDWebImage / Glide) streaming
+  const unauthRaw = await fetch(`${status.url}/v1/sessions/session-1/attachments/att-raw-1/raw`)
+  assert.equal(unauthRaw.status, 401)
+  const authRaw = await fetch(`${status.url}/v1/sessions/session-1/attachments/att-raw-1/raw`, {
+    headers: { authorization: `Bearer ${paired.deviceId}.${paired.accessToken}` },
+  })
+  assert.equal(authRaw.status, 200)
+  assert.equal(authRaw.headers.get('content-type'), 'image/png')
+  assert.equal(authRaw.headers.get('cache-control'), 'private, max-age=31536000, immutable')
+  assert.equal(authRaw.headers.get('x-content-type-options'), 'nosniff')
+  const rawBuf = Buffer.from(await authRaw.arrayBuffer())
+  assert.deepEqual(rawBuf, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))
+  console.log('  ok  authenticated GET /attachments/:id/raw streams binary bytes with immutable cache headers')
 
   console.log('\nparity gateway checks passed')
 } finally {
