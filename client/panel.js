@@ -3,7 +3,7 @@
  * column. The pairing QR leads because it is the only path that needs no typing;
  * the address, password and device list follow as read-and-copy rows.
  */
-import { createElement as h, useCallback, useEffect, useState } from 'react'
+import { createElement as h, useCallback, useEffect, useRef, useState } from 'react'
 
 import { BRIDGE_ENDPOINTS } from './api.js'
 import { qrSvgMarkup } from './qr.js'
@@ -15,13 +15,20 @@ import { qrSvgMarkup } from './qr.js'
  * @returns The panel body.
  */
 export function PhonePanel({ rpcCall, t }) {
-  const [status, setStatus] = useState(null)
+  const [status, setStatus] = useState(/** @type {ClientBridgeStatus | null} */ (null))
   const [error, setError] = useState(false)
   const [copied, setCopied] = useState('')
-  const [pairing, setPairing] = useState(null)
+  const [pairing, setPairing] = useState(/** @type {ClientPairingPayload | null} */ (null))
   const [pairingBusy, setPairingBusy] = useState(false)
   const [pairingError, setPairingError] = useState('')
   const [now, setNow] = useState(() => Date.now())
+  const copyTimerRef = useRef(/** @type {ReturnType<typeof setTimeout> | null} */ (null))
+  useEffect(
+    () => () => {
+      if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current)
+    },
+    [],
+  )
 
   const load = useCallback(async () => {
     try {
@@ -59,7 +66,8 @@ export function PhonePanel({ rpcCall, t }) {
     try {
       await navigator.clipboard.writeText(value)
       setCopied(tag)
-      setTimeout(() => setCopied(''), 1500)
+      if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current)
+      copyTimerRef.current = setTimeout(() => setCopied(''), 1500)
     } catch {
       // Clipboard permission is the browser's decision.
     }

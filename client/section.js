@@ -9,7 +9,7 @@
  * so values align, destructive actions drawn as outlines, and nothing that shifts
  * when a QR appears.
  */
-import { createElement as h, useCallback, useEffect, useState } from 'react'
+import { createElement as h, useCallback, useEffect, useRef, useState } from 'react'
 
 import { BRIDGE_ENDPOINTS } from './api.js'
 import { qrSvgMarkup } from './qr.js'
@@ -24,22 +24,37 @@ const MIN_PASSWORD_LENGTH = 16
  * @returns The section.
  */
 export function MobileBridgeSection({ rpcCall, t }) {
-  const [status, setStatus] = useState(null)
+  const [status, setStatus] = useState(/** @type {ClientBridgeStatus | null} */ (null))
   const [error, setError] = useState(false)
   const [revealed, setRevealed] = useState(false)
   // The polled status never carries the password; it is read only when shown or copied.
-  const [password, setPassword] = useState(null)
+  const [password, setPassword] = useState(/** @type {string | null} */ (null))
   const [copied, setCopied] = useState('')
   const [busy, setBusy] = useState(false)
-  const [pairing, setPairing] = useState(null)
+  const [pairing, setPairing] = useState(/** @type {ClientPairingPayload | null} */ (null))
   const [pairingBusy, setPairingBusy] = useState(false)
   const [pairingError, setPairingError] = useState('')
-  const [caps, setCaps] = useState(null)
+  const [caps, setCaps] = useState(/** @type {ClientBridgeSettings | null} */ (null))
   const [capsBusy, setCapsBusy] = useState(false)
   const [capsNote, setCapsNote] = useState('')
   const [passwordDraft, setPasswordDraft] = useState('')
   const [passwordNote, setPasswordNote] = useState({ kind: 'none', text: '' })
   const [now, setNow] = useState(() => Date.now())
+  const transientTimersRef = useRef(/** @type {Set<ReturnType<typeof setTimeout>>} */ (new Set()))
+  const scheduleNoteReset = useCallback((/** @type {() => void} */ fn, /** @type {number} */ delayMs) => {
+    const id = setTimeout(() => {
+      transientTimersRef.current.delete(id)
+      fn()
+    }, delayMs)
+    transientTimersRef.current.add(id)
+  }, [])
+  useEffect(() => {
+    const timers = transientTimersRef.current
+    return () => {
+      for (const id of timers) clearTimeout(id)
+      timers.clear()
+    }
+  }, [])
 
   const load = useCallback(async () => {
     try {
@@ -99,7 +114,7 @@ export function MobileBridgeSection({ rpcCall, t }) {
     try {
       await navigator.clipboard.writeText(value)
       setCopied(tag)
-      setTimeout(() => setCopied(''), 1500)
+      scheduleNoteReset(() => setCopied(''), 1500)
     } catch {
       // Clipboard permission is the browser's decision; the value stays selectable.
     }
@@ -138,7 +153,7 @@ export function MobileBridgeSection({ rpcCall, t }) {
         setPassword(result.value.password)
         setRevealed(true)
         setPasswordNote({ kind: 'done', text: t('passwordSaved') })
-        setTimeout(() => setPasswordNote({ kind: 'none', text: '' }), 2500)
+        scheduleNoteReset(() => setPasswordNote({ kind: 'none', text: '' }), 2500)
         await load()
       } else {
         setPasswordNote({ kind: 'error', text: result?.error?.message ?? t('passwordInvalid') })
@@ -161,7 +176,7 @@ export function MobileBridgeSection({ rpcCall, t }) {
         setPassword(result.value.password)
         setRevealed(true)
         setPasswordNote({ kind: 'done', text: t('passwordSaved') })
-        setTimeout(() => setPasswordNote({ kind: 'none', text: '' }), 2500)
+        scheduleNoteReset(() => setPasswordNote({ kind: 'none', text: '' }), 2500)
         await load()
       }
     } finally {
@@ -179,7 +194,7 @@ export function MobileBridgeSection({ rpcCall, t }) {
         setStatus(result.value)
         setCaps({ ...result.value.settings })
         setCapsNote(t('capsSaved'))
-        setTimeout(() => setCapsNote(''), 2000)
+        scheduleNoteReset(() => setCapsNote(''), 2000)
       } else {
         setCapsNote(result?.error?.message ?? t('failed'))
       }

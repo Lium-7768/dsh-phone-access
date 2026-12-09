@@ -13,7 +13,7 @@
  *
  * @module dsh-phone-access
  */
-import { chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, readFileSync } from 'node:fs'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { homedir, networkInterfaces } from 'node:os'
 import { join } from 'node:path'
@@ -24,11 +24,8 @@ import { MobileGateway } from './gateway/mobile-gateway.ts'
 
 import { startFront, type FrontHandle } from './front.ts'
 import { exchangeLaunchToken } from './launch-token.ts'
-import {
-  authenticatedUrl as authenticatedHostUrl,
-  currentLaunchToken,
-  listenForLaunchToken,
-} from './launch-token-source.ts'
+import { createLaunchTokenSource } from './launch-token-source.ts'
+import { writePrivateFileSync } from './private-file.ts'
 import { AuthRateLimit, PasswordStore } from './password.ts'
 import { PersistentDeviceRegistry } from './persistent-registry.ts'
 import { BRIDGE_RPC_CHANNEL, handleSettingsRpc, type Result } from './settings-rpc.ts'
@@ -88,9 +85,6 @@ export interface Config {
    */
   allowFullAccess?: boolean
 }
-
-/** Live bridge state the Settings section reads, set once boot completes. */
-let settingsSectionState: SettingsSectionState | undefined
 
 /** Live bridge state the Settings section reads, set once boot completes. */
 interface SettingsSectionState {
@@ -186,15 +180,23 @@ export function apply(ctx: Context, raw: Config = {}): void {
   // token. `authenticatedUrl` is the supported way to obtain that token.
   ctx.inject(['connection', 'webServer'], hostCtx => {
     const origin = hostCtx.webServer.getOrigin()
-    // rc.3 moved the token exchange into the authentication plugin's private closure. The
-    // plugin still announces its own URL with the token in it, so the token is captured
-    // from that announcement instead of asked for.
-    listenForLaunchToken(hostCtx)
+    let settingsSectionState: SettingsSectionState | undefined
+    let fiberDisposed = false
+    let activeTeardown: (() => Promise<void>) | undefined
+    const launchTokens = createLaunchTokenSource(hostCtx)
 
-    // Boot first: the RPC surface below only serves what boot publishes, and an
-    // error there must not stop the bridge from starting.
+    hostCtx.effect(() => async () => {
+      fiberDisposed = true
+      settingsSectionState = undefined
+      if (activeTeardown !== undefined) {
+        const stop = activeTeardown
+        activeTeardown = undefined
+        await stop()
+      }
+    })
+
     void boot(origin).catch((error: unknown) => {
-      warn(error instanceof Error ? error.message : String(error))
+      if (!fiberDisposed) warn(error instanceof Error ? error.message : String(error))
     })
 
     // A channel of this plugin's own. The shared `/api` channel takes exactly one
@@ -292,14 +294,19 @@ export function apply(ctx: Context, raw: Config = {}): void {
       // providers fill the announcement list a turn later. Wait for the captured token
       // rather than for the event, so a slow settle is not mistaken for a missing token.
       const deadline = Date.now() + LAUNCH_TOKEN_WAIT_MS
-      while (currentLaunchToken() === undefined && Date.now() < deadline)
-        await new Promise(resolve => setTimeout(resolve, 50))
-      if (currentLaunchToken() === undefined) {
+      while (!fiberDisposed && launchTokens.current() === undefined && Date.now() < deadline) {
+        await new Promise<void>(resolve => {
+          const timer = setTimeout(resolve, 50)
+          timer.unref?.()
+        })
+      }
+      if (fiberDisposed) return undefined
+      if (launchTokens.current() === undefined) {
         warn('the host has not announced its launch token; /api calls will be rejected')
         return undefined
       }
       try {
-        return await exchangeLaunchToken(authenticatedHostUrl(hostOrigin))
+        return await exchangeLaunchToken(launchTokens.authenticatedUrl(hostOrigin))
       } catch (error) {
         warn(`cookie exchange failed: ${error instanceof Error ? error.message : String(error)}`)
         return undefined
@@ -346,6 +353,10 @@ export function apply(ctx: Context, raw: Config = {}): void {
         allowFullAccess: () => settings.allowFullAccess,
       })
       const { url: gatewayUrl } = await gateway.start()
+      if (fiberDisposed) {
+        await gateway.stop()
+        return
+      }
       log(`gateway listening at ${gatewayUrl}`)
 
       const hostFor = (lan: boolean): string => (lan ? '0.0.0.0' : '127.0.0.1')
@@ -365,7 +376,17 @@ export function apply(ctx: Context, raw: Config = {}): void {
           forwardedFor,
           log: message => log(message),
         })
-      let front: FrontHandle = await openFront(cfg.port, listenHost())
+      let front: FrontHandle
+      try {
+        front = await openFront(cfg.port, listenHost())
+      } catch (error) {
+        await gateway.stop()
+        throw error
+      }
+      if (fiberDisposed) {
+        await Promise.allSettled([front.close(), gateway.stop()])
+        return
+      }
       let lanAddress = settings.lan ? pickLanAddress() : null
       log(`front listening on ${listenHost()}:${String(front.port)}`)
 
@@ -413,7 +434,7 @@ export function apply(ctx: Context, raw: Config = {}): void {
       /** Generation of the start in flight, if any. */
       let tunnelStarting: number | undefined
       /** Set when the plugin stops, so a late retry or start does not leave cloudflared behind. */
-      let disposed = false
+      let tunnelExitRetry: ReturnType<typeof setTimeout> | undefined
       /** The tunnel currently serving, or undefined when it never started or has exited. */
       const liveTunnel = (): TunnelHandle | undefined => (tunnel?.isRunning() === true ? tunnel : undefined)
 
@@ -448,8 +469,7 @@ export function apply(ctx: Context, raw: Config = {}): void {
         // The password is not written here: the settings page reads it on demand, and
         // a status file is the kind of thing that ends up in a bug report.
         const statusPath = join(cfg.dataDir, 'status.json')
-        writeFileSync(statusPath, JSON.stringify(status, null, 2), { mode: 0o600 })
-        chmodSync(statusPath, 0o600)
+        writePrivateFileSync(statusPath, JSON.stringify(status, null, 2))
       }
 
       /**
@@ -460,7 +480,7 @@ export function apply(ctx: Context, raw: Config = {}): void {
        * retry twice cannot spawn two cloudflared processes.
        */
       const connectTunnel = async (): Promise<void> => {
-        if (settings.tunnel === 'off' || disposed) return
+        if (settings.tunnel === 'off' || fiberDisposed) return
         const generation = tunnelGeneration
         if (tunnelStarting === generation) return
         tunnelStarting = generation
@@ -478,8 +498,13 @@ export function apply(ctx: Context, raw: Config = {}): void {
             tunnelError = message
             warn(`tunnel stopped: ${message}`)
             publishStatus()
-            const retry = setTimeout(() => void connectTunnel(), 5_000)
-            retry.unref?.()
+            if (fiberDisposed) return
+            if (tunnelExitRetry !== undefined) clearTimeout(tunnelExitRetry)
+            tunnelExitRetry = setTimeout(() => {
+              tunnelExitRetry = undefined
+              void connectTunnel()
+            }, 5_000)
+            tunnelExitRetry.unref?.()
           }
           started =
             settings.tunnel === 'named'
@@ -492,7 +517,7 @@ export function apply(ctx: Context, raw: Config = {}): void {
                   onExit,
                 })
               : await startTunnel({ port: front.port, log, timeoutMs, onExit })
-          if (generation !== tunnelGeneration || disposed) {
+          if (generation !== tunnelGeneration || fiberDisposed) {
             // The owner changed or disabled the tunnel while this one was starting.
             started.stop()
             return
@@ -576,14 +601,22 @@ export function apply(ctx: Context, raw: Config = {}): void {
       }, 120_000)
       tunnelRetry.unref?.()
 
-      ctx.effect(() => () => {
-        disposed = true
+      activeTeardown = async (): Promise<void> => {
         tunnelGeneration += 1
         clearInterval(tunnelRetry)
+        if (tunnelExitRetry !== undefined) {
+          clearTimeout(tunnelExitRetry)
+          tunnelExitRetry = undefined
+        }
         tunnel?.stop()
-        void front.close()
-        void gateway.stop()
-      })
+        tunnel = undefined
+        await Promise.allSettled([front.close(), gateway.stop()])
+      }
+      if (fiberDisposed) {
+        const stop = activeTeardown
+        activeTeardown = undefined
+        await stop()
+      }
     }
   })
 }

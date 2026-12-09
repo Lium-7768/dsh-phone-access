@@ -9,8 +9,8 @@
  *
  * @module dsh-phone-access/settings
  */
-import { chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
-import { dirname } from 'node:path'
+import { readFileSync } from 'node:fs'
+import { writePrivateFileSync } from './private-file.ts'
 
 /** Public tunnel modes the section may choose. */
 export type TunnelMode = 'named' | 'quick' | 'off'
@@ -60,20 +60,18 @@ export function readSettings(path: string, fallback: BridgeSettings): BridgeSett
       hostname: typeof parsed.hostname === 'string' ? parsed.hostname : fallback.hostname,
       allowFullAccess: typeof parsed.allowFullAccess === 'boolean' ? parsed.allowFullAccess : fallback.allowFullAccess,
     }
-  } catch {
+  } catch (error) {
+    void error
     return fallback
   }
 }
 
 /**
- * Persist the choices, readable only by the owner.
+ * Persist the choices atomically, readable only by the owner.
  *
  * @param path - File holding the choices.
  * @param value - Choices to store.
  */
 export function writeSettings(path: string, value: BridgeSettings): void {
-  mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
-  writeFileSync(path, JSON.stringify(value, null, 2), { mode: 0o600 })
-  // `mode` applies only when the file is created; tighten one an older build left open.
-  chmodSync(path, 0o600)
+  writePrivateFileSync(path, JSON.stringify(value, null, 2))
 }

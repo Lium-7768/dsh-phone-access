@@ -1,109 +1,95 @@
 /**
- * The host's per-process launch token, captured from the URL it publishes for itself.
+ * Scoped capture of the host launch token from its own entry-URL announcement.
  *
- * From rc.3 on, `connection` no longer exposes `authenticatedUrl`: the token-exchange
- * method moved into the host-authentication-token plugin's private closure. That plugin
- * still announces its own URL — with the token in it — through `webserver/entry-url`, and
- * any plugin in the process may listen. Capturing the token from that announcement is the
- * supported way for an in-process consumer to reach `/api`, which is what the phone
- * gateway needs a cookie for.
+ * Each plugin context owns its own listener and deferred turn timer so reloading or
+ * unloading the plugin leaves no module-level singleton state or uncancelled timer.
  *
- * The announcement is not readable during dispatch: the host emits the event with an
- * empty list, and its providers append their entries a turn of the event loop later. A
- * listener that reads the list synchronously therefore always sees nothing.
+ * @module dsh-phone-access/launch-token-source
  */
+import type { Context } from '@deepseek-ai/cordis'
 
-/** Query parameter the host writes its launch token into. */
-const TOKEN_QUERY = 'token'
+/** One entry the host collects when it announces `webserver/entry-url`. */
+interface EntryUrl {
+  readonly url: string
+}
 
-let launchToken: string | undefined
-let listening = false
+/** Scoped reader for the host launch token captured by one plugin fiber. */
+export interface LaunchTokenSource {
+  /** Current launch token, or `undefined` until the host announces one. */
+  current: () => string | undefined
+  /**
+   * Build the loopback URL that `exchangeLaunchToken` trades for a session cookie.
+   *
+   * @param origin - Loopback origin of the running host.
+   * @returns Origin carrying `?token=<launchToken>` once known, otherwise `origin`.
+   */
+  authenticatedUrl: (origin: string) => string
+}
 
 /**
- * Extract the token from one announced entry URL.
+ * Extract the `token` query value from an announced entry URL.
  *
- * @param url - The announced URL, absolute and carrying the token when the host set one.
- * @returns The token, or undefined when this URL carries none.
+ * @param raw - The announced URL string.
+ * @returns The launch token when present and non-empty.
  */
-function tokenOf(url: string): string | undefined {
+function tokenFromEntryUrl(raw: string): string | undefined {
   try {
-    const value = new URL(url).searchParams.get(TOKEN_QUERY)
-    return value === null || value === '' ? undefined : value
-  } catch {
-    // A malformed announcement is not this consumer's to diagnose; a later one may carry it.
+    const token = new URL(raw).searchParams.get('token')
+    return token !== null && token !== '' ? token : undefined
+  } catch (error) {
+    void error
     return undefined
   }
 }
 
 /**
- * Record the token from an announcement, keeping the first one seen.
+ * Create a lifecycle-owned launch token reader bound to `ctx`.
  *
- * The host announces once per process, so the first value is the current one; reloading
- * the authentication plugin reuses the same token through its root-scoped map.
- *
- * @param entries - Entry URLs the host published for itself.
+ * @param ctx - Host plugin context emitting `webserver/entry-url`.
+ * @returns Scoped launch token reader.
  */
-function noteAnnouncedEntries(entries: ReadonlyArray<{ url?: string }>): void {
-  if (launchToken !== undefined) return
-  for (const entry of entries) {
-    if (typeof entry.url !== 'string') continue
-    const token = tokenOf(entry.url)
-    if (token === undefined) continue
-    launchToken = token
-    return
+export function createLaunchTokenSource(ctx: Context): LaunchTokenSource {
+  let launchToken: string | undefined
+  const pendingTimers = new Set<ReturnType<typeof setTimeout>>()
+  const events = ctx as unknown as {
+    on: (name: string, listener: (entries: EntryUrl[]) => void) => () => boolean
   }
-}
 
-/**
- * The launch token this process published, if it has been announced yet.
- *
- * @returns The token, or undefined before the host announces its entry URLs.
- */
-export function currentLaunchToken(): string | undefined {
-  return launchToken
-}
-
-/**
- * Subscribe to the host's entry-URL announcements.
- *
- * Subscribing is idempotent because a plugin reload would otherwise stack listeners on a
- * context that outlives the reload.
- *
- * @param ctx - Plugin context carrying the host's event bus.
- */
-export function listenForLaunchToken(ctx: { on(event: string, listener: (...args: never[]) => void): unknown }): void {
-  if (listening) return
-  listening = true
-  ctx.on('webserver/entry-url', ((_baseUrl: string, announced: unknown) => {
-    if (!Array.isArray(announced)) return
-    // Read after dispatch, not during it. The microtask covers providers that appended
-    // synchronously, the timer covers one that deferred, and both are cheap no-ops once a
-    // token is recorded.
+  const disposeListener = events.on('webserver/entry-url', entries => {
     const read = (): void => {
-      const entries: Array<{ url?: string }> = []
-      for (const value of announced as unknown[]) {
-        if (value === null || typeof value !== 'object') continue
-        const url: unknown = (value as { url?: unknown }).url
-        entries.push(typeof url === 'string' ? { url } : {})
+      for (const entry of entries) {
+        const found = tokenFromEntryUrl(entry.url)
+        if (found !== undefined) {
+          launchToken = found
+          return
+        }
       }
-      noteAnnouncedEntries(entries)
     }
-    queueMicrotask(read)
-    setTimeout(read, 10)
-  }) as (...args: never[]) => void)
-}
+    read()
+    if (launchToken === undefined) {
+      const timer = setTimeout(() => {
+        pendingTimers.delete(timer)
+        read()
+      }, 10)
+      timer.unref?.()
+      pendingTimers.add(timer)
+    }
+  })
 
-/**
- * Build the URL carrying the launch token, for the cookie exchange.
- *
- * @param baseUrl - The host origin, without a path.
- * @returns The authenticated URL.
- * @throws {Error} When the host has not announced its token yet.
- */
-export function authenticatedUrl(baseUrl: string): string {
-  if (launchToken === undefined)
-    throw new Error('the host has not announced its launch token yet; it is published once per process')
-  const url = new URL(baseUrl)
-  url.searchParams.set(TOKEN_QUERY, launchToken)
-  return url.href
+  ctx.effect(() => () => {
+    disposeListener()
+    for (const timer of pendingTimers) clearTimeout(timer)
+    pendingTimers.clear()
+    launchToken = undefined
+  })
+
+  return {
+    current: () => launchToken,
+    authenticatedUrl: (origin: string): string => {
+      if (launchToken === undefined) return origin
+      const url = new URL(origin)
+      url.searchParams.set('token', launchToken)
+      return url.toString()
+    },
+  }
 }

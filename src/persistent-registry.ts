@@ -3,11 +3,13 @@
  *
  * The upstream registry keeps paired devices in memory, so every restart forgets
  * them and the phone has to pair again. This subclass hydrates from a JSON file
- * and writes it back after each mutation.
+ * and writes it back atomically after each mutation.
+ *
+ * @module dsh-phone-access/persistent-registry
  */
-import { chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
-import { dirname } from 'node:path'
+import { readFileSync } from 'node:fs'
 import { MobileDeviceRegistry, type MobileDeviceSnapshot } from './gateway/device-registry.ts'
+import { writePrivateFileSync } from './private-file.ts'
 
 /** Registry bound to one file on disk. */
 export class PersistentDeviceRegistry extends MobileDeviceRegistry {
@@ -17,14 +19,16 @@ export class PersistentDeviceRegistry extends MobileDeviceRegistry {
    * @param path - File holding the device snapshots.
    */
   constructor(path: string) {
-    super(load(path))
+    const initial = load(path)
+    super(initial)
     this.#path = path
     // Stamp records from before 0.1.13 once, so their idle clock survives restarts.
-    if (load(path).some(snapshot => snapshot.lastUsedAt === undefined)) {
+    if (initial.some(snapshot => snapshot.lastUsedAt === undefined)) {
       try {
         this.#flush()
-      } catch {
+      } catch (error) {
         // An unwritable file keeps working from memory; the stamp is retried on use.
+        void error
       }
     }
   }
@@ -80,16 +84,15 @@ export class PersistentDeviceRegistry extends MobileDeviceRegistry {
   protected override touched(): void {
     try {
       this.#flush()
-    } catch {
+    } catch (error) {
       // A failed write only loses the usage stamp; authentication already succeeded.
+      void error
     }
   }
 
-  /** Write the current snapshot, readable only by the owner. */
+  /** Write the current snapshot atomically, readable only by the owner. */
   #flush(): void {
-    mkdirSync(dirname(this.#path), { recursive: true, mode: 0o700 })
-    writeFileSync(this.#path, JSON.stringify(this.snapshot(), null, 2), { mode: 0o600 })
-    chmodSync(this.#path, 0o600)
+    writePrivateFileSync(this.#path, JSON.stringify(this.snapshot(), null, 2))
   }
 }
 
@@ -103,7 +106,8 @@ function load(path: string): MobileDeviceSnapshot[] {
   try {
     const parsed: unknown = JSON.parse(readFileSync(path, 'utf8'))
     return Array.isArray(parsed) ? (parsed as MobileDeviceSnapshot[]) : []
-  } catch {
+  } catch (error) {
+    void error
     return []
   }
 }

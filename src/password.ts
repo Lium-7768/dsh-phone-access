@@ -6,8 +6,8 @@
  * a caller that keeps guessing is locked out.
  */
 import { randomBytes, timingSafeEqual } from 'node:crypto'
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
-import { dirname } from 'node:path'
+import { existsSync, readFileSync } from 'node:fs'
+import { writePrivateFileSync } from './private-file.js'
 
 /** Failures allowed per client before a lock. */
 const MAX_FAILURES = 5
@@ -223,7 +223,5 @@ function readOrCreate(path: string): string {
  * @param value - Secret to write.
  */
 function writeSecret(path: string, value: string): void {
-  mkdirSync(dirname(path), { recursive: true })
-  writeFileSync(path, `${value}\n`, { mode: 0o600 })
-  chmodSync(path, 0o600)
+  writePrivateFileSync(path, `${value}\n`)
 }

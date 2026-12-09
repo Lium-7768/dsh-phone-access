@@ -38,16 +38,18 @@ export function apply(ctx) {
   const rpcCall = (endpoint, payload) => ctx.connection.rpc.call(BRIDGE_RPC_CHANNEL, endpoint, payload)
   const injected = () => ({ rpcCall, t: translate })
 
-  ctx.slots.inject('settings.section', () => ctx.slots.register(
-    {
-      name: 'settings.section',
-      id: 'phone-access',
-      order: 2,
-      label: () => translate('nav'),
-      inject: injected,
-    },
-    MobileBridgeSection,
-  ))
+  ctx.slots.inject('settings.section', () =>
+    ctx.slots.register(
+      {
+        name: 'settings.section',
+        id: 'phone-access',
+        order: 2,
+        label: () => translate('nav'),
+        inject: injected,
+      },
+      MobileBridgeSection,
+    ),
+  )
 
   // The panel and the command live in session scope. Registering them is
   // best-effort: a host without the right pane must still show the section.
@@ -55,21 +57,26 @@ export function apply(ctx) {
     // Stage one: the tab type. Address routing runs through this registry, so a
     // body registered without it is unreachable — the type is what claims the
     // address the command opens.
-    ctx.effect(() => ctx.sidebarRightTabs.register({
-      id: RESOURCE_TYPE,
-      kind: RESOURCE_TYPE,
-      patterns: [`dsh-resource://${RESOURCE_TYPE}/**`],
-      title: address => panelTitle(address, translate),
-    }), 'phone-access: tab type')
+    ctx.effect(
+      () =>
+        ctx.sidebarRightTabs.register({
+          id: RESOURCE_TYPE,
+          kind: RESOURCE_TYPE,
+          patterns: [`dsh-resource://${RESOURCE_TYPE}/**`],
+          title: address => panelTitle(address, translate),
+        }),
+      'phone-access: tab type',
+    )
     // Stage two: the body, keyed by the type's id.
-    ctx.slots.inject('sidebar.right.pane.tab', () => ctx.slots.register(
-      { name: 'sidebar.right.pane.tab', key: RESOURCE_TYPE, locale: NS, inject: injected },
-      PhonePanel,
-    ))
-    ctx.slots.inject('sidebar.right.pane.tab.title', () => ctx.slots.register(
-      { name: 'sidebar.right.pane.tab.title', key: RESOURCE_TYPE },
-      () => translate('nav'),
-    ))
+    ctx.slots.inject('sidebar.right.pane.tab', () =>
+      ctx.slots.register(
+        { name: 'sidebar.right.pane.tab', key: RESOURCE_TYPE, locale: NS, inject: injected },
+        PhonePanel,
+      ),
+    )
+    ctx.slots.inject('sidebar.right.pane.tab.title', () =>
+      ctx.slots.register({ name: 'sidebar.right.pane.tab.title', key: RESOURCE_TYPE }, () => translate('nav')),
+    )
   } catch (error) {
     console.warn('phone-access: right pane unavailable', error)
   }
@@ -77,26 +84,28 @@ export function apply(ctx) {
   ctx.inject(['commandUi'], scope => {
     const commands = scope.commandUi
     if (commands === undefined) return
-    ctx.effect(() => commands.register({
-      name: 'phone',
-      label: () => translate('commandLabel'),
-      description: () => translate('commandDescription'),
-      available: () => true,
-      ui: {
-        kind: 'action',
-        run: session => {
-          const id = session?.sessionId ?? session?.id
-          if (id === undefined) return
-          try {
-            ctx.sidebarRight.openResource(
-              `dsh-resource://${RESOURCE_TYPE}/${encodeURIComponent(String(id))}/panel`,
-            )
-          } catch (error) {
-            console.warn('phone-access: cannot open the panel', error)
-          }
-        },
-      },
-    }), 'phone-access: /phone command')
+    ctx.effect(
+      () =>
+        commands.register({
+          name: 'phone',
+          label: () => translate('commandLabel'),
+          description: () => translate('commandDescription'),
+          available: () => true,
+          ui: {
+            kind: 'action',
+            run: session => {
+              const id = session?.sessionId ?? session?.id
+              if (id === undefined) return
+              try {
+                ctx.sidebarRight.openResource(`dsh-resource://${RESOURCE_TYPE}/${encodeURIComponent(String(id))}/panel`)
+              } catch (error) {
+                console.warn('phone-access: cannot open the panel', error)
+              }
+            },
+          },
+        }),
+      'phone-access: /phone command',
+    )
   })
 }
 

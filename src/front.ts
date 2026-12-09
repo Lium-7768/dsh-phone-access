@@ -20,6 +20,9 @@ const AUTH_BODY_LIMIT = 16 * 1024
 /** A sign-in body must arrive within this long, so a slow sender cannot hold sockets open. */
 const AUTH_BODY_TIMEOUT_MS = 10_000
 
+/** Idle timeout for unary forwarded gateway calls (SSE `/v1/events` stays unbounded). */
+const UPSTREAM_RPC_TIMEOUT_MS = 45_000
+
 /** Options for {@link startFront}. */
 export interface FrontOptions {
   /** Loopback origin of the DSH host and its gateway listener. */
@@ -251,14 +254,22 @@ function forward(
         if (value === undefined || HOP_BY_HOP.has(name.toLowerCase())) continue
         outHeaders[name] = value
       }
+      outHeaders['x-content-type-options'] = 'nosniff'
       response.writeHead(status, outHeaders)
       upstreamResponse.pipe(response)
     },
   )
+  const isEventStream = path === '/v1/events' || path.startsWith('/v1/events?')
+  if (!isEventStream) {
+    upstream.setTimeout(UPSTREAM_RPC_TIMEOUT_MS, () => {
+      upstream.destroy(new Error('upstream timed out'))
+    })
+  }
   upstream.on('error', () => {
     if (!response.headersSent) writeJson(response, 502, failure('upstream', '桌面端运行时暂不可用。'))
     else response.end()
   })
+  request.on('error', () => upstream.destroy())
   // A phone that hangs up mid-stream must release the gateway's side as well.
   response.on('close', () => upstream.destroy())
   request.pipe(upstream)
@@ -400,7 +411,11 @@ function failure(code: string, message: string): { contractVersion: 1; error: { 
  */
 function writeJson(response: ServerResponse, status: number, payload: unknown): void {
   const body = JSON.stringify(payload)
-  response.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+  response.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'cache-control': 'no-store',
+    'x-content-type-options': 'nosniff',
+  })
   response.end(body)
 }
 
