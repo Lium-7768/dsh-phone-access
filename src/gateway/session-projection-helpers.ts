@@ -16,6 +16,8 @@ export type PendingInteraction = {
   waterfallCallId?: string
   /** Tool call id of a timed-out question answered through `userQuestions/answer`. */
   continuedCallId?: string
+  /** Timeout handle id of a blocking `user-questions/request` deadline. */
+  timeoutId?: string
 }
 
 /** Wire summary of one DSH Session. */

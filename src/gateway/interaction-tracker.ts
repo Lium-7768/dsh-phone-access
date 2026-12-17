@@ -61,6 +61,19 @@ export class InteractionTracker {
     return false
   }
 
+  /** Ask the Host to permanently disable a blocking question timeout while keeping it answerable. */
+  async holdTimeout(rpcId: string): Promise<{ held: boolean }> {
+    const interaction = this.#pending.get(rpcId)
+    if (interaction === undefined || interaction.type !== 'question/requested' || interaction.timeoutId === undefined) {
+      return { held: false }
+    }
+    const held = await this.#dsh.call<boolean>('userQuestions/holdTimeout', {
+      agentId: interaction.sessionId,
+      id: interaction.timeoutId,
+    })
+    return { held: held === true }
+  }
+
   /** Validate, forward, and resolve a `/v1/interactions/respond` submission. */
   async respond(rpcId: string, result: unknown): Promise<unknown> {
     const interaction = this.#pending.get(rpcId)
@@ -116,15 +129,22 @@ export class InteractionTracker {
         receivedAt: new Date().toISOString(),
       }
     } else if (frame.event === 'user-questions/request') {
+      const rawTimeout =
+        request.timeout !== null && typeof request.timeout === 'object' && !Array.isArray(request.timeout)
+          ? (request.timeout as Record<string, unknown>)
+          : undefined
+      const timeoutId = typeof rawTimeout?.id === 'string' ? rawTimeout.id : undefined
       pending = {
         rpcId: eventId,
         type: 'question/requested',
         sessionId,
         ...(typeof request.callId === 'string' ? { waterfallCallId: request.callId } : {}),
+        ...(timeoutId === undefined ? {} : { timeoutId }),
         payload: {
           type: 'question/requested',
           sessionId,
           ...(typeof request.callId === 'string' ? { callId: request.callId } : {}),
+          ...(timeoutId === undefined ? {} : { timeoutId }),
           questions: request.questions,
         },
         receivedAt: new Date().toISOString(),

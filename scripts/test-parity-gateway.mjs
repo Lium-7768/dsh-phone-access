@@ -37,6 +37,12 @@ function pushSubagentFrame(frame) {
   subagentQueue.push(frame)
   subagentNotify()
 }
+const hostEventQueue = []
+let hostEventNotify = () => {}
+function pushHostEvent(frame) {
+  hostEventQueue.push(frame)
+  hostEventNotify()
+}
 
 const gateway = new MobileGateway({
   host: '127.0.0.1',
@@ -173,8 +179,19 @@ const gateway = new MobileGateway({
       await idle(signal)
     },
     async *openEvents(signal) {
-      await idle(signal)
+      yield { type: 'ready', clientId: 'parity-client' }
+      while (!signal.aborted) {
+        if (hostEventQueue.length > 0) {
+          yield hostEventQueue.shift()
+          continue
+        }
+        await new Promise(resolve => {
+          hostEventNotify = resolve
+          signal.addEventListener('abort', resolve, { once: true })
+        })
+      }
     },
+    async answerEvent() {},
     async respondToEvent() {},
   },
 })
@@ -327,6 +344,27 @@ try {
   const rawBuf = Buffer.from(await authRaw.arrayBuffer())
   assert.deepEqual(rawBuf, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))
   console.log('  ok  authenticated GET /attachments/:id/raw streams binary bytes with immutable cache headers')
+
+  // 7. /v1/sessions/list projects pendingInteractions counts for cross-workspace Attention Inbox
+  pushHostEvent({
+    type: 'waterfall',
+    event: 'approval/request',
+    eventId: 'apr-list-1',
+    agentId: 'session-1',
+    request: { toolName: 'bash', reason: 'pnpm test' },
+  })
+  await new Promise(resolve => setTimeout(resolve, 60))
+  const listWithApproval = await postJson('/v1/sessions/list', {})
+  assert.equal(listWithApproval.status, 200)
+  const mainItem = listWithApproval.json.data.items.find(i => i.sessionId === 'session-1')
+  const childItem = listWithApproval.json.data.items.find(i => i.sessionId === 'child-1')
+  assert.equal(mainItem.pendingInteractions, 1)
+  assert.equal(childItem.pendingInteractions, undefined)
+  pushHostEvent({ type: 'cancel', eventId: 'apr-list-1' })
+  await new Promise(resolve => setTimeout(resolve, 60))
+  const listCleared = await postJson('/v1/sessions/list', {})
+  assert.equal(listCleared.json.data.items.find(i => i.sessionId === 'session-1').pendingInteractions, undefined)
+  console.log('  ok  /v1/sessions/list projects live pendingInteractions count per session')
 
   console.log('\nparity gateway checks passed')
 } finally {

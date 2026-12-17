@@ -1,5 +1,12 @@
 # 更新记录
 
+## 0.1.18（2026-12-17）
+
+- 新增 `GET /v1/sessions/:id/attachments/:attachmentId/raw` 认证二进制附件流端点（带 `ETag` 与不可变缓存头），供手机端原生图片缓存使用。
+- `/v1/sessions/list` 返回各会话实时的 `pendingInteractions` 待处理交互数量。
+- 透传 `user-questions/request` 的 `timeoutId` 字段，并新增 `POST /v1/interactions/hold` 转发 `userQuestions/holdTimeout`，防止桌面端超时审批（如 CUA 应用授权）在手机查看期间自动过期。
+- 抽取 `UpstreamFollowManager` 统一管理 Host 实时流订阅与重连生命周期，并收紧 Cordis 生命周期清理、原子 0600 凭据写入与符号链接路径限制。
+
 ### 0.1.13 工作区补充（2026-12-06）
 
 - 新增 `POST /v1/schedules/delete-inactive`，转发桌面端 `schedule/deleteInactive`，一次清除已结束任务并保留运行中和已暂停任务。

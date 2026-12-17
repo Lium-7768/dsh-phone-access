@@ -106,6 +106,7 @@ const gateway = new MobileGateway({
         }
       if (endpoint === 'session/prompt') return { accepted: true }
       if (endpoint === 'userQuestions/answer') return true
+      if (endpoint === 'userQuestions/holdTimeout') return true
       throw new Error(`Unexpected endpoint: ${endpoint}`)
     },
     open(endpoint, _args, signal) {
@@ -118,6 +119,23 @@ const gateway = new MobileGateway({
     openEvents(signal) {
       return (async function* () {
         yield { type: 'ready', clientId: 'client-1' }
+        yield {
+          type: 'waterfall',
+          event: 'user-questions/request',
+          eventId: 'uq-timeout-1',
+          agentId: 'session-1',
+          request: {
+            timeout: { id: 'timeout-1' },
+            questions: [
+              {
+                id: 'cua-app-access',
+                question: 'Allow access to Notes?',
+                options: [{ label: 'Allow' }, { label: 'Deny' }],
+                intent: { kind: 'approval', approve: 'Allow', reject: 'Deny' },
+              },
+            ],
+          },
+        }
         await idle(signal)
       })()
     },
@@ -253,6 +271,30 @@ try {
     assert.deepEqual(calls[0].args.request.content, [])
     assert.equal(calls[0].args.request.clientTimeZone, 'Asia/Shanghai')
   })
+
+  await check(
+    'blocking userQuestions expose timeoutId and /v1/interactions/hold calls userQuestions/holdTimeout',
+    async () => {
+      calls.length = 0
+      const pending = await (await post('/v1/sessions/session-1/interactions', {})).json()
+      const blocking = pending.data.items.find(item => item.rpcId === 'uq-timeout-1')
+      assert.ok(blocking, 'expected blocking question in pending list')
+      assert.equal(blocking.payload.timeoutId, 'timeout-1')
+
+      const held = await post('/v1/interactions/hold', { rpcId: 'uq-timeout-1' })
+      assert.equal(held.status, 200)
+      const heldJson = await held.json()
+      assert.equal(heldJson.data.held, true)
+      assert.deepEqual(calls[0], {
+        endpoint: 'userQuestions/holdTimeout',
+        args: { agentId: 'session-1', id: 'timeout-1' },
+      })
+
+      const missing = await post('/v1/interactions/hold', { rpcId: 'missing-rpc' })
+      assert.equal(missing.status, 200)
+      assert.equal((await missing.json()).data.held, false)
+    },
+  )
 
   await check(
     'continued userQuestions appear in pending interactions and answer through userQuestions/answer',

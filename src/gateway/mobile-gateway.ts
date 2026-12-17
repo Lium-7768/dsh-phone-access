@@ -454,9 +454,11 @@ export class MobileGateway {
           ...summary,
           items: (summary.items ?? []).map(item => {
             const read = this.#upstream.getReadState(item.sessionId)
+            const pendingInteractions = this.#interactions.forSession(item.sessionId).length
             return {
               ...withVisibleSessionMetadata(item, this.#upstream.getProjections(item.sessionId)),
               ...(read === undefined ? {} : read),
+              ...(pendingInteractions > 0 ? { pendingInteractions } : {}),
             }
           }),
           workspaces: mobileWorkspaces(sessionList.items),
@@ -544,6 +546,12 @@ export class MobileGateway {
     if (url.pathname === '/v1/interactions/respond') {
       const rpcId = typeof body.rpcId === 'string' ? body.rpcId : ''
       const receipt = await this.#interactions.respond(rpcId, body.result)
+      await writeJson(response, 200, this.#wrapResponse(receipt))
+      return
+    }
+    if (url.pathname === '/v1/interactions/hold') {
+      const rpcId = typeof body.rpcId === 'string' ? body.rpcId : ''
+      const receipt = await this.#interactions.holdTimeout(rpcId)
       await writeJson(response, 200, this.#wrapResponse(receipt))
       return
     }
