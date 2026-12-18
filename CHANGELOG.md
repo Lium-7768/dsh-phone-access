@@ -1,5 +1,11 @@
 # 更新记录
 
+## 0.1.19（2026-12-18）
+
+- 新增进程内回环 Peer 认证（`createLoopbackPeerAuth`），在支持 `connection.createPeer` 与 `connection.authentication.register` 的宿主上直接签发只限当前 Fiber 生命周期的 Cookie 与 owner Peer，避免多条实时流共用凭证时的 `409` 冲突并消除等待启动令牌的超时阻塞；旧版宿主继续回退至 launch-token 交换。
+- 修复 `DshLoopbackClient` 在 WebSocket 仍处于 `CONNECTING` 阶段被中止（`AbortSignal`）时未先终止连接并抛出 `AbortError` 的问题。
+- 优化会话订阅快照状态计算：`POST /v1/sessions/:id/subscriptions` 在无新历史增量或会话仍在运行中时，同步查询 `session/list` 返回真实的 `running` 状态，避免重连后短暂误报为 `idle`。
+
 ## 0.1.18（2026-12-17）
 
 - 新增 `GET /v1/sessions/:id/attachments/:attachmentId/raw` 认证二进制附件流端点（带 `ETag` 与不可变缓存头），供手机端原生图片缓存使用。
