@@ -298,11 +298,24 @@ try {
   await new Promise(resolve => setTimeout(resolve, 80))
   assert.ok(sseEvents.some(e => e.type === 'gateway/ready'))
 
+  const mainSubCreated = await postJson('/v1/sessions/session-1/subscriptions', {
+    lastSeenSeq: 0,
+  })
+  assert.equal(mainSubCreated.status, 200)
+  assert.equal(mainSubCreated.json.data.snapshot.status, 'running')
+
+  const idleSubCreated = await postJson('/v1/sessions/session-idle/subscriptions', {
+    lastSeenSeq: 0,
+  })
+  assert.equal(idleSubCreated.status, 200)
+  assert.equal(idleSubCreated.json.data.snapshot.status, 'idle')
+
   const subCreated = await postJson('/v1/sessions/session-1/subagents/child-1/subscriptions', {
     mode: 'continuable',
     lastSeenSeq: 1,
   })
   assert.equal(subCreated.status, 200)
+  assert.equal(subCreated.json.data.snapshot.status, 'running')
   const subId = subCreated.json.data.subscriptionId
   const actRes = await postJson(`/v1/subscriptions/${encodeURIComponent(subId)}/activate`, {
     activationToken: subCreated.json.data.activationToken,

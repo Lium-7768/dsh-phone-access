@@ -188,15 +188,39 @@ export class DshLoopbackClient {
       wake?.()
       wake = undefined
     }
+    const streamId = randomUUID()
+    const handleAbort = (): void => {
+      if (socket.readyState === WebSocket.OPEN) {
+        if (!settled) socket.send(JSON.stringify({ type: 'cancel', streamId }))
+        socket.close()
+      } else if (socket.readyState === WebSocket.CONNECTING) {
+        socket.terminate()
+      }
+      if (!settled) enqueue({ kind: 'closed' })
+    }
     const opened = new Promise<void>((resolve, reject) => {
-      socket.once('open', resolve)
-      socket.once('error', reject)
+      const onAbortBeforeOpen = (): void => {
+        socket.terminate()
+        reject(new DOMException('Aborted', 'AbortError'))
+      }
+      if (signal.aborted) {
+        onAbortBeforeOpen()
+        return
+      }
+      signal.addEventListener('abort', onAbortBeforeOpen, { once: true })
+      socket.once('open', () => {
+        signal.removeEventListener('abort', onAbortBeforeOpen)
+        resolve()
+      })
+      socket.once('error', error => {
+        signal.removeEventListener('abort', onAbortBeforeOpen)
+        reject(error)
+      })
     })
     // `ws` emits 'error' again after the socket opened (a reset, a malformed frame).
     // With no listener left that would be an uncaught exception in the desktop process;
     // the 'close' that follows already ends the stream.
     socket.on('error', () => undefined)
-    const streamId = randomUUID()
     const handleMessage = (data: WebSocket.Data): void => {
       const text = Array.isArray(data)
         ? Buffer.concat(data).toString()
@@ -212,19 +236,11 @@ export class DshLoopbackClient {
     const handleClose = (): void => {
       if (!settled) enqueue({ kind: 'closed' })
     }
-    const handleAbort = (): void => {
-      if (socket.readyState === WebSocket.CONNECTING || socket.readyState === WebSocket.OPEN) {
-        if (!settled) socket.send(JSON.stringify({ type: 'cancel', streamId }))
-        socket.close()
-      }
-    }
     try {
       await opened
       socket.on('message', handleMessage)
       socket.once('close', handleClose)
       signal.addEventListener('abort', handleAbort, { once: true })
-      // An abort may already have fired between construction and this registration.
-      // oxlint-disable-next-line typescript/no-unnecessary-condition
       if (signal.aborted) handleAbort()
       socket.send(JSON.stringify({ type: 'open', streamId, endpoint, payload: { args } }))
       while (true) {

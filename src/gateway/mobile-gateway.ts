@@ -744,20 +744,33 @@ export class MobileGateway {
     const lastSeenSeq = optionalNonnegativeInteger(body.lastSeenSeq, '上次事件水位线必须是非负整数。') ?? 0
     const subscription = this.#streamHub.registerSubscription(deviceId, sessionId, address, lastSeenSeq)
     this.#upstream.ensureFollow(sessionId, address)
-    let items: MobileHistoryItem[] = []
-    if (lastSeenSeq > 0) {
-      try {
-        const page = await this.#readHistoryPage(address, undefined, undefined)
-        items = page.items.filter(item => typeof item.seq === 'number' && item.seq > lastSeenSeq)
-        for (const item of items) {
-          if (item.seq !== undefined && item.seq > subscription.snapshotSeq) subscription.snapshotSeq = item.seq
-        }
-      } catch (error) {
-        void error
-        items = []
-      }
+    const waiting = this.#interactions.hasPendingForSession(sessionId)
+    const [pageResult, running] = await Promise.all([
+      lastSeenSeq > 0
+        ? this.#readHistoryPage(address, undefined, undefined).catch((error: unknown) => {
+            void error
+            return undefined
+          })
+        : Promise.resolve(undefined),
+      waiting
+        ? Promise.resolve(false)
+        : this.#dsh
+            .call<DshSessionList>('session/list', { _request: {} })
+            .then(
+              summary => summary.items?.some(item => item.sessionId === sessionId && item.running === true) === true,
+            )
+            .catch((error: unknown) => {
+              if (error instanceof DshLoopbackError) return false
+              throw error
+            }),
+    ])
+    const items: MobileHistoryItem[] = pageResult
+      ? pageResult.items.filter(item => typeof item.seq === 'number' && item.seq > lastSeenSeq)
+      : []
+    for (const item of items) {
+      if (item.seq !== undefined && item.seq > subscription.snapshotSeq) subscription.snapshotSeq = item.seq
     }
-    const status = this.#interactions.hasPendingForSession(sessionId) ? 'waiting' : 'idle'
+    const status = waiting ? 'waiting' : running ? 'running' : inferSessionStatus(items)
     return {
       subscriptionId: subscription.subscriptionId,
       activationToken: subscription.activationToken,

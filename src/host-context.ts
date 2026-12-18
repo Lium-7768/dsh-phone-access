@@ -9,6 +9,19 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Fiber, Inject, Plugin } from '@deepseek-ai/cordis'
 
+/** Request metadata passed by `dsh-client-connection` into `authentication.register`. */
+export interface HostAuthRequest {
+  readonly headers: Headers | Readonly<Record<string, string | readonly string[] | undefined>>
+  readonly signal?: AbortSignal | undefined
+  readonly socket?: { readonly destroyed: boolean } | undefined
+}
+
+/** In-process Peer handle created by `connection.createPeer`. */
+export interface HostPeerScope {
+  readonly signal: AbortSignal
+  dispose(): Promise<void>
+}
+
 declare module '@deepseek-ai/cordis' {
   interface Context {
     /** HTTP host the desktop publishes its own surfaces on. */
@@ -31,15 +44,19 @@ declare module '@deepseek-ai/cordis' {
     }
     /** The host's connection service. Route admission lives on the route itself. */
     readonly connection: {
-      /** Launch-token exchange, split out of this service in rc.3. */
-      readonly authentication: {
-        /**
-         * Mint a URL carrying the host's launch token.
-         *
-         * @param baseUrl - The host origin, without a path.
-         * @returns The URL the bridge exchanges for a loopback cookie.
-         */
-        authenticatedUrl(baseUrl: string): string
+      /** Create one in-process Peer scoped to this plugin context. */
+      createPeer?: (options: {
+        readonly principal: { readonly kind: 'owner' }
+        readonly interactions?: 'answer' | 'none'
+      }) => HostPeerScope
+      /** Credential registry and legacy launch-token helper on Connection. */
+      readonly authentication?: {
+        /** Register a request authenticator checked on `/api/*` and `/api/remote.mux`. */
+        register?: (provider: {
+          authenticate(request: HostAuthRequest): HostPeerScope | undefined
+        }) => () => Promise<void> | void
+        /** Legacy launch-token URL helper present before rc.3. */
+        authenticatedUrl?: (baseUrl: string) => string
       }
     }
     /**

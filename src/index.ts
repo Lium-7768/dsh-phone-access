@@ -25,6 +25,7 @@ import { MobileGateway } from './gateway/mobile-gateway.ts'
 import { startFront, type FrontHandle } from './front.ts'
 import { exchangeLaunchToken } from './launch-token.ts'
 import { createLaunchTokenSource } from './launch-token-source.ts'
+import { createLoopbackPeerAuth } from './loopback-peer-auth.ts'
 import { writePrivateFileSync } from './private-file.ts'
 import { AuthRateLimit, PasswordStore } from './password.ts'
 import { PersistentDeviceRegistry } from './persistent-registry.ts'
@@ -38,8 +39,8 @@ const MAX_BRIDGE_BODY_BYTES = 1024 * 1024
 /** Cordis plugin name used by loader diagnostics. */
 export const name = 'dsh-phone-access'
 
-/** Longest a boot waits for the host's entry-URL announcement, which lands after startup settles. */
-const LAUNCH_TOKEN_WAIT_MS = 30_000
+/** Longest a legacy boot (without in-process Peer registration) waits for an entry-URL announcement. */
+const LEGACY_LAUNCH_TOKEN_WAIT_MS = 5_000
 
 /** Configuration accepted from `cordis.patch.yml`. */
 export interface Config {
@@ -175,15 +176,17 @@ export function apply(ctx: Context, raw: Config = {}): void {
     ctx.logger?.warn?.(`mobile-bridge: ${message}`)
   }
 
-  // `/api` admits only an authenticated peer in the current release, so the
-  // gateway's loopback client carries the cookie the host mints from its launch
-  // token. `authenticatedUrl` is the supported way to obtain that token.
+  // `/api` and `/api/remote.mux` admit only an authenticated owner Peer. Register an
+  // ephemeral loopback credential + owner Peer directly when `connection.createPeer` and
+  // `connection.authentication.register` are present; fall back to launch-token exchange
+  // only on older host builds.
   ctx.inject(['connection', 'webServer'], hostCtx => {
     const origin = hostCtx.webServer.getOrigin()
     let settingsSectionState: SettingsSectionState | undefined
     let fiberDisposed = false
     let activeTeardown: (() => Promise<void>) | undefined
-    const launchTokens = createLaunchTokenSource(hostCtx)
+    const directAuth = createLoopbackPeerAuth(hostCtx)
+    const launchTokens = directAuth === undefined ? createLaunchTokenSource(hostCtx) : undefined
 
     hostCtx.effect(() => async () => {
       fiberDisposed = true
@@ -289,24 +292,30 @@ export function apply(ctx: Context, raw: Config = {}): void {
      * @param hostOrigin - Loopback origin of the running host.
      * @returns The cookie header value, or undefined when the host set none.
      */
-    async function obtainCookie(hostOrigin: string): Promise<string | undefined> {
-      // The host announces once, shortly after its web application settles, and its
-      // providers fill the announcement list a turn later. Wait for the captured token
-      // rather than for the event, so a slow settle is not mistaken for a missing token.
-      const deadline = Date.now() + LAUNCH_TOKEN_WAIT_MS
-      while (!fiberDisposed && launchTokens.current() === undefined && Date.now() < deadline) {
+    async function obtainLegacyCookie(hostOrigin: string, waitMs: number): Promise<string | undefined> {
+      const deadline = Date.now() + waitMs
+      while (
+        !fiberDisposed &&
+        launchTokens !== undefined &&
+        launchTokens.current() === undefined &&
+        Date.now() < deadline
+      ) {
         await new Promise<void>(resolve => {
           const timer = setTimeout(resolve, 50)
           timer.unref?.()
         })
       }
       if (fiberDisposed) return undefined
-      if (launchTokens.current() === undefined) {
-        warn('the host has not announced its launch token; /api calls will be rejected')
+      const authenticatedUrl =
+        launchTokens?.current() !== undefined
+          ? launchTokens.authenticatedUrl(hostOrigin)
+          : hostCtx.connection.authentication?.authenticatedUrl?.(hostOrigin)
+      if (authenticatedUrl === undefined) {
+        if (waitMs > 0) warn('the host has not announced its launch token; /api calls will be rejected')
         return undefined
       }
       try {
-        return await exchangeLaunchToken(launchTokens.authenticatedUrl(hostOrigin))
+        return await exchangeLaunchToken(authenticatedUrl)
       } catch (error) {
         warn(`cookie exchange failed: ${error instanceof Error ? error.message : String(error)}`)
         return undefined
@@ -324,17 +333,21 @@ export function apply(ctx: Context, raw: Config = {}): void {
       }
       const password = new PasswordStore(join(cfg.dataDir, 'password'))
       const devices = new PersistentDeviceRegistry(join(cfg.dataDir, 'devices.json'))
-      const cookie = await obtainCookie(hostOrigin)
+      const cookie =
+        directAuth !== undefined ? directAuth.cookie : await obtainLegacyCookie(hostOrigin, LEGACY_LAUNCH_TOKEN_WAIT_MS)
       if (cookie === undefined) warn('could not obtain a loopback cookie; /api calls will be rejected')
-      // Each stream gets its own peer: a peer owns one socket, and the host drops
-      // it when that socket ends, so a shared credential would 401 the rest.
-      const mintCookie = async (): Promise<string | undefined> => {
-        try {
-          return await obtainCookie(hostOrigin)
-        } catch {
-          return undefined
-        }
-      }
+      // When using direct in-process Peer auth, all streams reuse the same owner Peer;
+      // only legacy `/connect` cookies need a fresh cookie per stream.
+      const mintCookie =
+        directAuth !== undefined
+          ? undefined
+          : async (): Promise<string | undefined> => {
+              try {
+                return await obtainLegacyCookie(hostOrigin, 0)
+              } catch {
+                return undefined
+              }
+            }
       // A choice saved from the section wins over the packaged config, so a reader
       // who cannot edit cordis.patch.yml can still decide what the phone reaches.
       const settingsPath = join(cfg.dataDir, 'settings.json')
